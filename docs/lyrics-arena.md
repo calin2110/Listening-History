@@ -151,8 +151,14 @@ selected, following the floor's rule (see [The game](#the-game)): the chorus on 
 no chorus or title line on Hard, the same from the second half on Impossible.
 
 - Tap any line to start there instead, or 🎲 for another suggestion.
-- **Give − / +**: how many lines the guesser gets (1–4). Easy and Medium start with two, Hard and Impossible
-  with one. Near the end of the song the selection moves up so all its lines fit.
+- **At first − / +**: how many lines the guesser sees at the start (1 to 4; usually 2 on Easy and Medium,
+  1 on Hard and Impossible).
+- **In all − / +**: how many lines they can get at most, the extra ones one at a time (up to 6; usually two
+  more than at first). Each extra line makes the song worth less (see [Points](#points)); the step shows it,
+  e.g. "Worth 9 → 6 → 3". Keep it low when a song gives itself away quickly: in Deftones' "Be Quiet and
+  Drive (Far Away)" everything after the first verse is "away, away, far away", so "in all" should equal "at
+  first". The extra lines are highlighted more lightly, with a dashed edge. Near the end of the song the
+  selection moves up so all its lines fit.
 - ✍️ **Keep** saves the lines with the song, and the draft goes on (the next pack, treasure or event).
 - ↩ **Pick another song** puts the song back: into the same pack, or, for a face-down card, you get a normal
   pack for that floor.
@@ -162,12 +168,12 @@ The deck panel shows the start of the chosen line under each song.
 
 ## The lyric sheet
 
-A finished deck becomes a list to copy onto paper, floor by floor, with the points per star for each floor.
-For every song:
+A finished deck becomes a list to copy onto paper, floor by floor, with each floor's top score. It starts
+with the rules in short (first lines, then one more at a time; 3 guesses per song; hum at any time for −1, then
+name it or give up). For every song:
 
-- the chosen lines, in bold;
-- **Hints**: up to three more lines, the ones that come next (at the end of the song, the ones before). Every
-  hint costs the same as on screen;
+- the chosen lines, in bold, with what the song is worth in front of the first line and of every extra line
+  (`[6] first line`, `[4] extra line`, `[2] last line`);
 - → the answer: title, artist and year, its rarity with the bonus (Rare +1, Epic +2, Legendary +3), and 👑 ×2
   for the boss song.
 
@@ -203,7 +209,7 @@ Tap a face-down card to turn it over at once (no need to wait for the others). A
 deck, where its line lights up, and the others drop away. Epic and Legendary pack banners shimmer, and the
 boss pack drops in with drums. The 🎴 face-down card shows its song big in the middle of the screen as it
 turns over. A treasure opens with a sparkle and its three power-ups are dealt in. In the game, the revealed
-song turns in with its rarity's burst and the stars you earned pop in one by one.
+song turns in with its rarity's burst and the points ladder pops in, with the step you got it on lit up.
 
 The sounds are made in the browser (no sound files). **🔊** at the top of the Arena switches them off and on,
 and the choice is remembered. With "reduce motion" switched on in your system settings, cards appear face up
@@ -313,6 +319,12 @@ the guesser's (0.8–1). A theme only appears when at least 3 of its songs are a
 
 ## How packs are chosen, and recency bias
 
+**No repeats between runs.** When a deck is finished, its songs are remembered for that guesser (in this
+browser, `music-stats-arena-past`): later drafts for the same person never offer them again, and songs that
+were offered but not taken in their last three runs come up about a third as often. A floor that runs out of
+fresh songs takes old ones back rather than show an empty pack. The start screen shows how many songs are left
+out per person, with **Forget earlier runs** to start over.
+
 1. **Theme.** Every theme with at least 3 available songs on the current floor can come up. Its chance is
    its base weight × a rarity factor (Common 1, Rare 0.85, Epic 0.6, Legendary 0.35), with these changes:
    - ×0.1 if the same kind of theme was one of the last three packs;
@@ -396,81 +408,106 @@ click them.
 deck they're the guesser's. On screen, click them during a guess. On paper, tick them off on the sheet and the
 presenter does what they say.
 
-| | Power-up | Effect |
-| --- | --- | --- |
-| 🎤 | Who sings? | Reveal the artist. |
-| 📅 | Calendar | Reveal the release year (or the peak year if unknown). |
-| 💿 | Liner notes | Reveal the album. |
-| 🔤 | Initials | Reveal the first letter of every title word, e.g. `T__ D____ o_ P____ o_ M___`. |
-| 🎶 | Chorus | Reveal the chorus line (the most repeated one) for free. On screen, kept if the song has none. |
-| 🎵 | Hum it | Play 3 seconds of the song (from where the preview gets audible). On paper: the presenter hums it. |
-| ⚖️ | Fifty-fifty | Two titles, one of them right; picking the wrong one is a wrong guess. On screen the wrong one is another song in your decks, by the same band when there is one. |
-| 🛡️ | Shield | The next wrong guess costs nothing. |
-| 🩹 | Second chance | Take back one hint or wrong guess (a wrong guess first). The lines already shown stay. |
-| ✖️ | Double down | Before the first hint or wrong guess: the floor points ×2 if guessed with at most one; otherwise no floor points for this song. |
-| 🙅 | Veto | Send the song back: the presenter plays another one of the same floor from their deck instead (if none is left, this one is dropped). |
+The strong ones come **instead of the next line** (a red dot on their icon): the song drops to the points of the
+next line, and that line never comes. So they can't be used on the last line. The others are free. None of them
+can be used after the presenter hummed the song.
 
-Power-ups never cost points. Each one is used once.
+| | Power-up | Costs | Effect |
+| --- | --- | --- | --- |
+| 🎤 | Who sings? | a line | The artist. |
+| 💿 | Liner notes | a line | The album. |
+| 🔤 | Initials | a line | The first letter of every title word, e.g. `T__ D____ o_ P____ o_ M___`. |
+| 🎶 | Chorus | a line | The chorus line (the most repeated one). On screen, kept if the song has none. |
+| 📅 | Calendar | free | The release year (or the guesser's peak year if unknown). |
+| 🔢 | Word count | free | How many words the title has. |
+| 📼 | Memory lane | free | The year the guesser played it most, and how many times they played it. |
+| 🌡️ | Warm or cold | free | After the next wrong guess, the presenter says whether it was the right band. |
+| 🛡️ | Shield | free | The next wrong guess doesn't count. |
+| 🩹 | Second chance | free | Take back a wrong guess, or what the last extra line cost (a wrong guess first). The lines already shown stay, but no line beyond the chosen ones comes. |
+| ✖️ | Double down | free | Before any extra line or guess: the points ×2 if guessed with the first lines, first try; none at all if not. |
+| 🙅 | Veto | free | Send the song back: the presenter plays another one of the same floor from their deck instead (if none is left, this one is dropped). |
+
+Each one is used once.
+
+**Gone: Fifty-fifty and the song clip.** The clip (3 seconds of the real song, then 1) gave songs away, and
+Fifty-fifty narrowed it down to a coin flip; both were too strong. A saved run that still has them simply loses
+them. The artist, album, initials and chorus gave as much away as several lines, so they cost one.
 
 ## The game
 
-**On paper**: the drafter reads (or sings) the lines from their sheet, each hint is the next line on it, and
-you count stars and points as below.
+**On paper**: the drafter reads (or sings) the first lines from their sheet, then one more at a time, and the
+guesser scores the points written in front of the last line read. Three guesses per song, and the drafter can
+hum the song at any time (below).
 
 **On screen** (optional): songs come floor by floor (all Easy songs first, then Medium…). In a duel the
 presenters alternate. A turn:
 
 1. **Look away.** The guesser looks away and the presenter taps "show me the song".
 2. **Choose the line.** The presenter sees the song, its story and its lyrics, with the lines chosen in the
-   draft already selected; they can tap another line to change them. The 🎲 button suggests a line following
-   the floor's rule. These are the floor rules, the same ones the draft uses for its suggestion:
+   draft already selected; they can tap another line or change **At first** and **In all**. The 🎲 button
+   suggests a line following the floor's rule. These are the floor rules, the same ones the draft uses:
 
-   | Floor | Where to start | Starting lines |
+   | Floor | Where to start | Lines at first / in all |
    | --- | --- | --- |
-   | 🌱 Easy | the chorus or the line everybody knows (a repeated line) | 2 |
-   | 🔥 Medium | any line from the first half | 2 |
-   | 💀 Hard | any line that isn't repeated (chorus) and doesn't contain the title | 1 |
-   | 👹 Impossible | the same, from the second half | 1 |
+   | 🌱 Easy | the chorus or the line everybody knows (a repeated line) | 2 / 4 |
+   | 🔥 Medium | any line from the first half | 2 / 4 |
+   | 💀 Hard | any line that isn't repeated (chorus) and doesn't contain the title | 1 / 3 |
+   | 👹 Impossible | the same, from the second half | 1 / 3 |
 
-   The presenter can change the number of starting lines (1–4). If no lyrics were found, present the song
-   from memory: read or sing a line yourself, and count every extra line as a hint. The list leaves out
-   section labels like "[Chorus]", "x2", and bits of web pages that sneak into crowd-sourced lyrics ("You
-   might also like", a "Resumen / Letras / Videos…" header). Titles drop "- 2012 Remaster", "(feat. …)",
-   "- Live at …" and the like, so the initials power-up and the guess are about the song's real name.
-3. **👀 Show.** The guesser sees only the lines, plus the song's rarity and the points at stake. They guess
-   out loud; the presenter judges whether it's the exact song (right title and band).
-   - ➕ **Next line** shows the next line. At the end of the song it shows the line before the excerpt.
-   - ❌ **Wrong guess** counts like a hint (unless 🛡️).
-   - ✅ **Got it** or 🏳️ **Give up** ends the turn.
-   - Stars: 0 hints or wrong guesses → ★★★, 1–2 → ★★, 3–5 → ★. At 6 the song is lost.
+   If no lyrics were found, present the song from memory: say the first lines, then tap "Next line" for
+   every extra one you give. The list leaves out section labels like "[Chorus]", "x2", and bits of web pages
+   that sneak into crowd-sourced lyrics ("You might also like", a "Resumen / Letras / Videos…" header). Titles
+   drop "- 2012 Remaster", "(feat. …)", "- Live at …" and the like, so the initials power-up and the guess are
+   about the song's real name.
+3. **👀 Show.** The guesser sees the first lines, the song's rarity, and the **points ladder**: what the song is
+   worth with the first lines and with each extra line, the current step lit. Under it: "2 of 4 lines", the
+   guesses left (❤️❤️❤️), and what it's worth now. They guess out loud; the presenter judges whether it's the
+   exact song (right title and band).
+   - ➕ **Next line · 4** shows one more line; the song drops to the next step of the ladder.
+   - When no more lines can come, **🏁 Last line** flashes and the button turns into ⏭️ **Skip song**.
+   - ❌ **Wrong guess**: no points lost, but each song has **3 guesses**. After two wrong ones, "last guess!"
+     flashes in red and the button says "(loses it)"; the third wrong guess loses the song. 🛡️ Shield: one
+     doesn't count.
+   - 🎵 **Hum it · 5**: at any time, once per song, the presenter hums the song: **−1 point**. After the hum
+     there are no more lines, no wrong guesses and no power-ups: the guesser names it (✅ Got it) or gives up
+     (🏳️). The button shows what the song is worth after the hum.
+   - ✅ **Got it · +6** (the points shown include the rarity bonus), or 🏳️ **Give up**.
+   - ⏭️ **Skip** and 🏳️ **Give up** ask "Are you sure you want to skip?" while the hum is still possible.
 4. **Reveal.** The cover, title, band and story appear and the preview plays. With the sing-it bonus on: did
    the guesser sing the line that comes next? ✔ is +1.
 
+The header shows the song number and a progress bar, and **🏁 Last song** on the final one.
+
 ## Points
 
-| Floor | Points per star | ★★★ |
-| --- | --- | --- |
-| 🌱 Easy | 1 | 3 |
-| 🔥 Medium | 2 | 6 |
-| 💀 Hard | 3 | 9 |
-| 👹 Impossible | 4 | 12 |
+A song is worth its floor's top score with the first lines, and less with every extra line, in even steps
+(never below 1 point). How many steps depends on how many extra lines the drafter allowed:
+
+| Floor | Top score | no extra line | 1 extra | 2 extra (usual) | 3 extra | 5 extra |
+| --- | --- | --- | --- | --- | --- | --- |
+| 🌱 Easy | 3 | 3 | 3 → 2 | 3 → 2 → 1 | 3 → 2 → 2 → 1 | 3 → 3 → 2 → 2 → 1 → 1 |
+| 🔥 Medium | 6 | 6 | 6 → 3 | 6 → 4 → 2 | 6 → 5 → 3 → 2 | 6 → 5 → 4 → 3 → 2 → 1 |
+| 💀 Hard | 9 | 9 | 9 → 5 | 9 → 6 → 3 | 9 → 7 → 5 → 2 | 9 → 8 → 6 → 5 → 3 → 2 |
+| 👹 Impossible | 12 | 12 | 12 → 6 | 12 → 8 → 4 | 12 → 9 → 6 → 3 | 12 → 10 → 8 → 6 → 4 → 2 |
 
 - **Rarity bonus**: Rare +1, Epic +2, Legendary +3. If the guesser gets the song, the bonus is theirs; if
   not, the presenter **steals** it. Rare picks are a gamble for the drafter.
-- 👑 **Boss song**: the floor points ×2 (not the rarity bonus).
-- ✖️ **Double down**: the floor points ×2 with at most one hint or wrong guess, otherwise no floor points.
+- 👑 **Boss song**: the points ×2 (the whole ladder; not the rarity bonus).
+- ✖️ **Double down**: the points ×2 if guessed with the first lines, first try (no hum), otherwise none.
   The rarity bonus works as usual (the guesser's if they got it, the presenter's if not).
+- 🎵 **Hummed**: −1 (never below 0).
 - 🎤 **Sing it**: +1.
-- 🎁 **Legendary loot**: guessing a Legendary song with ★★★ gives the guesser a random game power-up.
+- 🎁 **Legendary loot**: guessing a Legendary song with the first lines, first try, gives the guesser a random
+  game power-up.
 
 In a duel the highest score after the last song wins. The results show both scores, how many songs each of
-you guessed per floor and on the first try, and the five biggest moments.
+you guessed per floor and straight away, and the five biggest moments.
 
 **House rules worth agreeing on before you start:**
 - Does a live or remastered version count as the same song?
 - Is the band name needed, or is the title enough?
 - Is there a time limit per guess?
-- Can the guesser blurt out several titles? (Each one is a wrong guess.)
+- Can the guesser blurt out several titles? (Each one uses up a guess.)
 
 ## Saving, hall of fame and files
 
@@ -519,6 +556,10 @@ for those first, since the server shares one processor core between requests.
 | How likely songs the drafter knows less are, per floor | `AR_DRAFTER_KNOWS` | see [How packs are chosen](#how-packs-are-chosen-and-recency-bias) |
 | Binges that are legendary / epic / rare | `binge_level` in `arena_pool` | top 10 / next 20 / next 50 |
 | Forgotten favourites that are rare / epic | `rarity_of` in `arena_pool` | 40+ / 100+ plays |
-| Hints + wrong guesses before a song is lost | `AR_MAX_PENALTY` | 6 |
-| Floor points and starting lines | `AR_TIERS` | 1/2/3/4 points, 2/2/1/1 lines |
+| Guesses per song | `AR_TRIES` | 3 |
+| Lines in all / at first, at most | `AR_MAX_LINES`, `AR_MAX_START` | 6, 4 |
+| Top scores (points × 3) and the usual lines | `AR_TIERS` | 3/6/9/12 points; 2 of 4, 2 of 4, 1 of 3, 1 of 3 lines |
+| The points per extra line | `arLadder` | even steps from the top score, never below 1 |
+| Points off for humming | `AR_HUM_COST` | 1 |
+| Earlier runs: songs left out / offered songs less likely | `arPastRecord`, `arPickSongs` | all drafted songs / ×0.35 for the last 3 runs |
 | Power-ups | `AR_POWERUPS` | see above |

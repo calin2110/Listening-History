@@ -77,6 +77,7 @@
       <p class="hidden-note" id="hidden-note" hidden></p>
       <div class="funbar">
         <button type="button" class="fun-btn" id="recap-open">▶ Play your recap</button>
+        <button type="button" class="fun-btn wr-open" id="wr-open">🎁 Year in review</button>
         <button type="button" class="fun-btn ghostish" id="game-open">Play a game</button>
         <button type="button" class="fun-btn ghostish" id="hitster-open" hidden>🎵 Hitster</button>
         <button type="button" class="fun-btn ghostish" id="arena-open" hidden>🏟️ Lyrics Arena</button>
@@ -160,6 +161,22 @@
     <button type="button" class="recap-x" id="recap-close" aria-label="Close recap">×</button>
     <button type="button" class="recap-save" id="recap-save">Save image</button>
     <div class="recap-stage" id="recap-stage" aria-live="polite"></div>
+  </dialog>
+
+  <dialog id="wr" class="wr" aria-label="Year in review">
+    <div class="wr-frame menu" id="wr-frame">
+      <canvas class="wr-topo" id="wr-topo" aria-hidden="true"></canvas>
+      <div class="wr-bars" id="wr-bars"></div>
+      <div class="wr-tools">
+        <button type="button" id="wr-pause" aria-label="Pause">❚❚</button>
+        <button type="button" id="wr-mute" aria-pressed="true" aria-label="Music" title="Music">🔊</button>
+        <button type="button" id="wr-close" class="x" aria-label="Close">×</button>
+      </div>
+      <div class="wr-stage" id="wr-stage" aria-live="polite"></div>
+      <p class="wr-mark" aria-hidden="true">Year in review · What I listened to</p>
+      <button type="button" class="wr-share wr-ui" id="wr-share">↗ Share</button>
+      <div class="wr-how-box wr-ui" id="wr-how-box" hidden></div>
+    </div>
   </dialog>
 
   <dialog id="game" class="game" aria-labelledby="game-title">
@@ -283,6 +300,7 @@
   <script src="versus.js"></script>
   <script src="extras.js"></script>
   <script src="moods.js"></script>
+  <script src="wrapped.js"></script>
   <script src="hitster.js"></script>
   <script src="arena.js"></script>
   <script src="rules.js"></script>

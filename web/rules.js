@@ -48,7 +48,7 @@ const GAME_RULES = {
     <h4>Setup</h4>
     <ul><li><b>Whose songs?</b> One person, or everyone together. <b>From the top</b> 100, 200, 300 or 500 songs of the time
         frame. Songs from your last few games go to the back of the line so they don’t come straight back.</li>
-      <li>A game is ${typeof tune !== "undefined" ? tune.rounds : 10} songs. Songs without a preview clip are skipped automatically.</li></ul>
+      <li>A game is ${typeof tune !== "undefined" ? tune.rounds : 10} songs, each by a different band. Songs without a preview clip are skipped automatically.</li></ul>
     <h4>A round</h4>
     <ol><li>▶ plays the clip, from the point where the song gets audible (silent intros are skipped). Replay it as often as
         you like.</li>

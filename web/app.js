@@ -1179,4 +1179,4 @@ document.addEventListener("click", e => {
   } else if (e.target.closest("[data-unonly-all]")) {
     setHidden({only_clear: 1});
   }
-});
+});

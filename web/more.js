@@ -346,18 +346,23 @@ function tuneHeader() {
 
 // background loader: 3 downloads at a time until the game has all its clips;
 // songs without a preview are replaced by the next candidate. Clips stay compressed
-// until their round starts (decoded audio is ~10 MB per song).
+// until their round starts (decoded audio is ~10 MB per song). No band comes up twice in a
+// game: a song is skipped while another one by the same band is loaded or on its way.
+const tuneBand = song => String(song.key || "").split("\t")[0] || normSong(song.sub);
 function startLoader() {
   const gen = tune.gen = (tune.gen || 0) + 1;              // a new game cancels the old loader
   // songs from your last few games go to the back of the line, so they don't come straight back
   const recent = new Set(tuneRecent());
   const cands = shuffle(tune.pool.slice());
   cands.sort((a, b) => recent.has(a.key) - recent.has(b.key));
-  Object.assign(tune, {cands, ready: [], waiters: [], loaded: 0, inflight: 0});
+  Object.assign(tune, {cands, ready: [], waiters: [], loaded: 0, inflight: 0, bands: new Set()});
   const wake = () => tune.waiters.splice(0).forEach(fn => fn());
   const worker = async () => {
     while (gen === tune.gen && tune.loaded + tune.inflight < tune.rounds && tune.cands.length) {
-      const song = tune.cands.shift();
+      const at = tune.cands.findIndex(c => !tune.bands.has(tuneBand(c)));
+      if (at < 0) break;                                   // every band left has its song (or one on its way)
+      const [song] = tune.cands.splice(at, 1);
+      tune.bands.add(tuneBand(song));
       tune.inflight++;
       let data = null;
       try {
@@ -369,7 +374,7 @@ function startLoader() {
       if (data && data.byteLength > 1000) {
         tune.loaded++;
         tune.ready.push({song, data});
-      }
+      } else tune.bands.delete(tuneBand(song));             // no clip: another song by that band may come instead
       wake();
     }
     wake();                                                  // let a waiting round see that we're out of songs
@@ -379,7 +384,7 @@ function startLoader() {
 function nextClip() {
   return new Promise(function check(resolve) {
     if (tune.ready.length) return resolve(tune.ready.shift());
-    if (!tune.cands.length && !tune.inflight) return resolve(null);
+    if (!tune.inflight && !tune.cands.some(c => !tune.bands.has(tuneBand(c)))) return resolve(null);
     tune.waiters.push(() => check(resolve));
   });
 }

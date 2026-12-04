@@ -15,7 +15,12 @@ searched recursively). Exports are recognized by name and contents:
                Tracks.json" and "Apple Music - Play History Daily
                Tracks.csv" from the same export to look up artists
 --spotify / --tidal still work for a single person (named by --name).
-Only the standard library is used.
+Needs DuckDB (pip install duckdb); everything else is the standard library.
+
+Data lives in music.duckdb (--db): each person's exports are read once and kept
+there, identified by a SHA-256 of the files' contents, so restarts with the same
+files skip reading them; lyrics, music info and cover links are kept per song,
+by the artist and full song title as written. The stats are SQL queries.
 
 API (all GET, JSON unless noted). Common parameters:
   from, to      YYYY-MM-DD (inclusive), empty = open
@@ -75,7 +80,6 @@ API (all GET, JSON unless noted). Common parameters:
 """
 
 import argparse
-import array
 import bisect
 import contextlib
 import csv
@@ -88,6 +92,7 @@ import mimetypes
 import os
 import random
 import re
+import signal
 import sys
 import threading
 import time
@@ -106,6 +111,11 @@ try:
     from zoneinfo import ZoneInfo
 except ImportError:                                    # Python < 3.9
     ZoneInfo = None
+
+try:
+    import duckdb
+except ImportError:
+    sys.exit("This server keeps its data in DuckDB. Install it once with:  pip install duckdb")
 
 UA = "Mozilla/5.0 (music-stats local server)"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -299,62 +309,160 @@ class Level:
 
 
 class Library:
-    def __init__(self, fuzzy=True, tz=None, tidal_local=False):
+    """Everyone's plays, in DuckDB.
+
+    The listening histories live in the store (Store, music.duckdb). At start-up the plays of
+    the histories given on the command line are copied into the in-memory database "rt", one row
+    per play, sorted by time, with everything the stats group by worked out once: the song, artist
+    and album ids, the local day and hour (in the play's own time zone), the weekday, month and
+    year. The stats are SQL queries over that table; Python only shapes their (small) results.
+
+      rt.allp    every play                                         (i = position in time order)
+      rt.act     the plays the stats see (without hidden artists)   (ART index on tid)
+      rt.tracks  per song: artist id, album id, Christmas song or not
+      rt.tinfo   per song: genre, release year, length, album size  (from music info, see MetaStore)
+      rt.tlyr, rt.twords   per song: lyrics language, mood mix and words (see MoodStore)
+    """
+
+    def __init__(self, store, fuzzy=True, tz=None, tidal_local=False):
+        self.store = store
         self.fuzzy = fuzzy
         self.tz = tz                                   # ZoneInfo, or None = this computer's time zone
         self.tidal_local = tidal_local
         self.people = []                               # names, index = person id
         self.key_to_id = {}
         self.keys, self.names, self.uris, self.albums, self.apple_ids = [], [], [], [], []
-        # (ts, track_id, person_id, source, ms, skipped (1/0/None), place, time zone name)
-        self.raw = []
-        self.extra = []                                # per play: (how it started, device), parallel to raw
-        self.meta_seed = {}                            # track key -> genre/year/duration from the exports
+        self.meta_seed = {}                            # (artist, title) -> genre/year/length from Apple library exports
         self.undated = 0
+        self.info_version, self.info_at = None, 0.0    # what rt.tinfo was last built from, and when
+        self.sync_lock = threading.Lock()
 
     def person(self, name):
         if name not in self.people:
             self.people.append(name)
         return self.people.index(name)
 
-    def _track(self, artist, title):
-        key = (norm_artist(artist, self.fuzzy), norm_title(title, self.fuzzy))
-        tid = self.key_to_id.get(key)
-        if tid is None:
-            tid = self.key_to_id[key] = len(self.keys)
-            self.keys.append("\t".join(key))
-            self.names.append(Counter())
-            self.uris.append(None)
-            self.albums.append(Counter())
-            self.apple_ids.append(None)
-        return tid
+    # ---------------------------------------------------------------- SQL --
+    def q(self, sql, params=None):
+        """Run a query on this thread's DuckDB connection and return all rows."""
+        cur = self.store.cursor()
+        return cur.execute(sql, params).fetchall() if params else cur.execute(sql).fetchall()
 
-    def add(self, pid, ts, artist, title, ms, source, uri=None, album=None, skipped=None, place=None,
-            tzname=None, apple_id=None, mode=None, device=None):
-        tid = self._track(artist, title)
-        self.names[tid][(artist, title)] += ms + 1
-        if uri and not self.uris[tid]:
-            self.uris[tid] = uri
-        if apple_id and not self.apple_ids[tid]:
-            self.apple_ids[tid] = apple_id
-        if album:
-            self.albums[tid][album] += ms + 1
-        t = parse_ts(ts)
-        if t is None:
-            self.undated += 1
-            t = 0.0                                    # only shows up in "all time"
-        self.raw.append((t, tid, pid, source, ms, skipped, place, tzname))
-        self.extra.append((mode, device))
-        return tid
+    def run(self, sql, params=None):
+        cur = self.store.cursor()
+        cur.execute(sql, params) if params else cur.execute(sql)
+
+    # Per person, over the plays of c in time order: a new run_tid / run_art / run_alb whenever the song /
+    # artist / album changes (no album also breaks the run), a new sid after 30+ minutes of silence (a
+    # listening session), a new arun when the album changes or 30 minutes pass (album_stats), and acut:
+    # the time of the next play if it has no album (which ends an album run without counting it).
+    SEQ_COLS = ("run_tid", "run_art", "run_alb", "sid", "arun", "acut")
+    SEQ_KEPT = (0, 30_000)                             # minimum play lengths rt.act has them for (the page's two)
+
+    @staticmethod
+    def seq_query(c):
+        """A query: the rows of c, plus SEQ_COLS."""
+        return f"""WITH seq_l AS (
+                SELECT *, lag(tid) OVER w AS p_tid, lag(art) OVER w AS p_art, lag(alb) OVER w AS p_alb,
+                       lag(ts) OVER w AS p_ts,
+                       CASE WHEN lead(i) OVER w IS NOT NULL AND lead(alb) OVER w IS NULL THEN lead(ts) OVER w END AS acut
+                FROM ({c}) WINDOW w AS (PARTITION BY pid ORDER BY i))
+            SELECT * EXCLUDE (p_tid, p_art, p_alb, p_ts, acut),
+                   sum(CASE WHEN tid = p_tid THEN 0 ELSE 1 END) OVER v AS run_tid,
+                   sum(CASE WHEN art = p_art THEN 0 ELSE 1 END) OVER v AS run_art,
+                   sum(CASE WHEN alb = p_alb THEN 0 ELSE 1 END) OVER v AS run_alb,
+                   sum(CASE WHEN ts - p_ts <= 1800 THEN 0 ELSE 1 END) OVER v AS sid,
+                   sum(CASE WHEN alb IS NULL OR p_alb IS NULL OR p_alb <> alb OR ts - p_ts > 1800 THEN 1 ELSE 0 END)
+                       OVER v AS arun,
+                   acut
+            FROM seq_l WINDOW v AS (PARTITION BY pid ORDER BY i ROWS UNBOUNDED PRECEDING)"""
+
+    def _seq(self, c, minplay_ms):
+        """c (counted plays, all columns) with run, session and album-run ids. rt.act has them for every
+        dated play, and for the plays of 30 s or more; a time frame only cuts runs at its edges, which
+        grouping handles. Other minimum lengths change which plays follow each other: worked out here."""
+        if not minplay_ms:
+            return c
+        if minplay_ms in self.SEQ_KEPT:
+            return (f"SELECT * REPLACE ({', '.join(f'{x}_{minplay_ms // 1000} AS {x}' for x in self.SEQ_COLS)}) "
+                    f"FROM ({c})")
+        kept = [f"{x}_{m // 1000}" if m else x for m in self.SEQ_KEPT for x in self.SEQ_COLS]
+        return self.seq_query(f"SELECT * EXCLUDE ({', '.join(kept)}) FROM ({c})")
+
+    @staticmethod
+    def frame(lo_ts, hi_ts, col="ts"):
+        """SQL condition for plays in [lo_ts, hi_ts). Without a start, undated plays (time 0) count too."""
+        parts = []
+        if lo_ts is not None:
+            parts.append(f"{col} >= {float(lo_ts)!r}::DOUBLE")
+        if hi_ts is not None:
+            parts.append(f"{col} < {float(hi_ts)!r}::DOUBLE")
+        return " AND ".join(parts) or "TRUE"
+
+    @staticmethod
+    def ids(xs):
+        """An SQL list of integer ids, e.g. (0, 1)."""
+        xs = [int(x) for x in xs]
+        return "(" + ", ".join(map(str, xs)) + ")" if xs else "(NULL)"
+
+    def song_names(self, tid):
+        """The ways this song is written in the histories, as (artist, full title) pairs: the usual
+        spelling first. Everything looked up per song is stored under these exact names."""
+        return self.spellings[tid]
 
     # ------------------------------------------------------------ indexing --
-    def finalize(self, hidden=()):
-        order = sorted(range(len(self.raw)), key=lambda i: self.raw[i][0])
-        self.raw = [self.raw[i] for i in order]
-        self.extra = [self.extra[i] for i in order]
-        self.ts = [p[0] for p in self.raw]
+    def finalize(self, parts, hidden=()):
+        """parts: [(dataset id, person id)] in the order given on the command line."""
+        t0 = time.time()
+        self.run("""CREATE OR REPLACE TABLE rt.raw AS
+            SELECT r.*, p.pid, p.ord::BIGINT * 4294967296 + r.seq AS pos
+            FROM raw_plays r
+            JOIN (SELECT unnest($ids) AS dataset, unnest($pids) AS pid, unnest($ords) AS ord) p USING (dataset)""",
+                 {"ids": [d for d, _ in parts], "pids": [p for _, p in parts], "ords": list(range(len(parts)))})
+
+        # songs: every (artist, title) spelling, in the order they first appear in the exports
+        rows = self.q("""SELECT artist, title, sum(ms + 1), min(pos),
+                                arg_min(uri, pos) FILTER (WHERE uri <> ''), min(pos) FILTER (WHERE uri <> ''),
+                                arg_min(apple_id, pos) FILTER (WHERE apple_id <> ''),
+                                min(pos) FILTER (WHERE apple_id <> '')
+                         FROM rt.raw GROUP BY artist, title ORDER BY min(pos)""")
+        uri_pos, aid_pos = [], []
+        var_a, var_t, var_tid = [], [], []
+        for artist, title, w, _, uri, upos, aid, apos in rows:
+            key = (norm_artist(artist, self.fuzzy), norm_title(title, self.fuzzy))
+            tid = self.key_to_id.get(key)
+            if tid is None:
+                tid = self.key_to_id[key] = len(self.keys)
+                self.keys.append("\t".join(key))
+                self.names.append(Counter())
+                self.uris.append(None)
+                self.albums.append(Counter())
+                self.apple_ids.append(None)
+                uri_pos.append(None)
+                aid_pos.append(None)
+            self.names[tid][(artist, title)] += int(w)
+            if uri and (uri_pos[tid] is None or upos < uri_pos[tid]):
+                self.uris[tid], uri_pos[tid] = uri, upos
+            if aid and (aid_pos[tid] is None or apos < aid_pos[tid]):
+                self.apple_ids[tid], aid_pos[tid] = aid, apos
+            var_a.append(artist)
+            var_t.append(title)
+            var_tid.append(tid)
+        variant_tid = {(a, t): tid for a, t, tid in zip(var_a, var_t, var_tid)}
+        for artist, title, album, w in self.q("""SELECT artist, title, album, sum(ms + 1) FROM rt.raw
+                                                WHERE album <> '' GROUP BY ALL ORDER BY min(pos)"""):
+            self.albums[variant_tid[(artist, title)]][album] += int(w)
+        for artist, title, *m in self.q("""SELECT l.artist, l.title, l.genre, l.year, l.duration_ms, l.track_count, l.track_no
+                                          FROM library_info l
+                                          JOIN (SELECT unnest($ids) AS dataset, unnest($ords) AS ord) p USING (dataset)
+                                          ORDER BY p.ord, l.seq""",
+                                       {"ids": [d for d, _ in parts], "ords": list(range(len(parts)))}):
+            self.meta_seed.setdefault((artist, title), dict(zip(("genre", "year", "duration_ms", "track_count",
+                                                                 "track_no"), m)))
+
         n = len(self.keys)
         self.display = [c.most_common(1)[0][0] for c in self.names]
+        self.spellings = [[n for n, _ in c.most_common()] for c in self.names]   # most played first
         self.album_name = [c.most_common(1)[0][0] if c else None for c in self.albums]
 
         # tracks
@@ -422,50 +530,117 @@ class Library:
             for i, k in enumerate(lvl.keys):
                 self.key_index[k] = (lvl, i)
 
-        # per play, in local time: hour of the week (Mon 0:00 = 0 ... Sun 23:00 = 167)
-        # and the calendar day (as a date ordinal)
-        zones = {}
-        self.how = bytearray(len(self.raw))
-        self.lday = array.array("i", bytes(4 * len(self.raw)))
-        for i, (t, _, _, src, _, _, _, tzname) in enumerate(self.raw):
-            if not t:
-                self.how[i] = 255
-                continue
-            if src == TIDAL and self.tidal_local:
-                d = datetime.fromtimestamp(t, timezone.utc)          # already local, kept as-is
-                self.how[i] = d.weekday() * 24 + d.hour
-                self.lday[i] = d.toordinal()
-                continue
-            z = None
-            if tzname and tzname not in zones:
-                if tzname.startswith("offset:"):           # Apple: seconds from UTC at that moment
-                    try:
-                        zones[tzname] = timezone(timedelta(seconds=int(tzname[7:])))
-                    except (ValueError, OverflowError):
-                        zones[tzname] = None
-                elif ZoneInfo:
-                    try:
-                        zones[tzname] = ZoneInfo(tzname)
-                    except Exception:
-                        zones[tzname] = None
-                else:
-                    zones[tzname] = None
-            if tzname:
-                z = zones[tzname]
-            z = z or self.tz
-            d = datetime.fromtimestamp(t, z) if z else datetime.fromtimestamp(t)   # else: this computer's zone
-            self.how[i] = d.weekday() * 24 + d.hour
-            self.lday[i] = d.toordinal()
+        self.run("""CREATE OR REPLACE TABLE rt.variants AS
+                    SELECT unnest($a) AS artist, unnest($t) AS title, unnest($tid)::INTEGER AS tid""",
+                 {"a": var_a, "t": var_t, "tid": var_tid})
+        xmas = [bool(self.XMAS.search(self.display[t][1]) or self.XMAS.search(self.album_name[t] or ""))
+                for t in range(n)]
+        self.run("""CREATE OR REPLACE TABLE rt.tracks AS
+                    SELECT unnest($tid)::INTEGER AS tid, unnest($art)::INTEGER AS art,
+                           nullif(unnest($alb), -1)::INTEGER AS alb, unnest($xmas) AS xmas""",
+                 {"tid": list(range(n)), "art": ar.of_track, "alb": al.of_track, "xmas": xmas})
 
-        # everything above covers all plays; what the stats see can leave out hidden artists
-        self.all_raw, self.all_extra, self.all_how, self.all_lday = self.raw, self.extra, self.how, self.lday
+        # every play, in time order (ties: the order of the exports on the command line)
+        self.run("""CREATE OR REPLACE TABLE rt.allp0 AS
+            SELECT (row_number() OVER (ORDER BY r.ts, r.pos) - 1)::INTEGER AS i, r.ts::DOUBLE AS ts, v.tid,
+                   r.pid::SMALLINT AS pid, r.source::TINYINT AS src, r.ms::BIGINT AS ms, r.skipped::TINYINT AS skipped,
+                   r.place, r.tzname, r.mode, r.device
+            FROM rt.raw r JOIN rt.variants v USING (artist, title)""")
+        self.run("DROP TABLE rt.raw")
+        self._local_time()
+        self.run("CREATE OR REPLACE TABLE rt.tinfo (tid INTEGER, genre VARCHAR, year INTEGER, duration_ms BIGINT, "
+                 "track_count INTEGER)")
+        moods = ", ".join(f"m_{m} DOUBLE" for m, _, _ in MOODS)
+        self.run(f"CREATE OR REPLACE TABLE rt.tlyr (tid INTEGER, inst BOOLEAN, lang VARCHAR, nw INTEGER, uniq INTEGER, "
+                 f"has BOOLEAN, top VARCHAR, share DOUBLE, {moods})")
+        self.run("CREATE OR REPLACE TABLE rt.twords (tid INTEGER, word VARCHAR, c INTEGER)")
+        self.undated = self.q("SELECT count(*) FROM rt.allp WHERE ts = 0")[0][0]
+
         self.credits = self._credits()
         self.credit_ms = Counter()                       # listening per credited artist name, hidden or not
-        for p in self.all_raw:
-            for n in self.credits[p[1]]:
-                self.credit_ms[n] += p[4]
+        for tid, ms in self.q("SELECT tid, sum(ms) FROM rt.allp GROUP BY tid"):
+            for name in self.credits[tid]:
+                self.credit_ms[name] += int(ms)
         self.credit_hay = {n: search_text(t) for n, t in self.credit_title.items()}
+        self.index_s = time.time() - t0
         self.set_hidden(hidden)
+
+    def _local_time(self):
+        """Local day, hour and weekday of every play, in the play's own time zone: Tidal rows carry a zone
+        name, Apple rows an offset from UTC; everything else uses --tz or this computer's zone. Offsets are
+        worked out once per zone and UTC day (and per play only on days a clock change happens)."""
+        zones = {}
+
+        def zone(name):
+            if name == "@":                            # Tidal times that are already local: keep them as they are
+                return "@"
+            if name not in zones:
+                z = None
+                if name.startswith("offset:"):         # Apple: seconds from UTC at that moment
+                    try:
+                        z = timezone(timedelta(seconds=int(name[7:])))
+                    except (ValueError, OverflowError):
+                        z = None
+                elif name and ZoneInfo:
+                    try:
+                        z = ZoneInfo(name)
+                    except Exception:
+                        z = None
+                zones[name] = z or self.tz
+            return zones[name]
+
+        def offset(z, t):
+            if z == "@":
+                return 0
+            if z is None:                              # this computer's time zone
+                return time.localtime(t).tm_gmtoff
+            return datetime.fromtimestamp(t, z).utcoffset().total_seconds()
+
+        ztag = "CASE WHEN src = 1 AND $tl THEN '@' ELSE coalesce(tzname, '') END"
+        zd, split = [], []
+        for name, d in self.q(f"SELECT DISTINCT {ztag}, floor(ts / 86400)::INTEGER FROM rt.allp0 WHERE ts <> 0",
+                              {"tl": self.tidal_local}):
+            z = zone(name)
+            a, b = offset(z, d * DAY), offset(z, d * DAY + DAY - 1)
+            if a == b:
+                zd.append((name, d, a))
+            else:
+                split.append((name, d))
+        ioff_i, ioff = [], []
+        for name, d in split:                          # a clock change that day: per play
+            z = zone(name)
+            for i, ts in self.q(f"SELECT i, ts FROM rt.allp0 WHERE ts <> 0 AND {ztag} = $z "
+                                f"AND floor(ts / 86400)::INTEGER = $d", {"tl": self.tidal_local, "z": name, "d": d}):
+                ioff_i.append(i)
+                ioff.append(offset(z, ts))
+        self.run("""CREATE OR REPLACE TABLE rt.zoff AS
+                    SELECT unnest($z) AS z, unnest($d)::INTEGER AS d, unnest($o)::DOUBLE AS off""",
+                 {"z": [x[0] for x in zd] or [""], "d": [x[1] for x in zd] or [0], "o": [x[2] for x in zd] or [0]})
+        self.run("CREATE OR REPLACE TABLE rt.ioff AS SELECT unnest($i)::INTEGER AS i, unnest($o)::DOUBLE AS off",
+                 {"i": ioff_i or [-1], "o": ioff or [0]})
+        self.run(f"""CREATE OR REPLACE TABLE rt.allp AS
+            WITH a AS (
+                SELECT p.*, CASE WHEN p.ts = 0 THEN NULL ELSE p.ts + coalesce(io.off, zo.off, 0) END AS lts
+                FROM rt.allp0 p
+                LEFT JOIN rt.zoff zo ON zo.z = ({ztag.replace('src', 'p.src').replace('tzname', 'p.tzname')})
+                                    AND zo.d = floor(p.ts / 86400)::INTEGER
+                LEFT JOIN rt.ioff io ON io.i = p.i),
+            b AS (SELECT *, floor(lts / 86400)::INTEGER AS le, floor(ts / 86400)::INTEGER AS ue FROM a)
+            SELECT i, ts, b.tid, pid, src, ms, skipped, place, mode, device,
+                   CASE WHEN lts IS NULL THEN 0 ELSE le + 719163 END AS lday,       -- date ordinal (0 = no date)
+                   DATE '1970-01-01' + le AS ldate,
+                   floor((lts - le * 86400.0) / 3600)::SMALLINT AS hour,
+                   ((le + 719162) % 7)::SMALLINT AS wd,                             -- Monday = 0
+                   year(DATE '1970-01-01' + le)::SMALLINT AS lyear,
+                   month(DATE '1970-01-01' + le)::TINYINT AS lmonth,
+                   (year(DATE '1970-01-01' + le) * 12 + month(DATE '1970-01-01' + le) - 1)::INTEGER AS lym,
+                   year(DATE '1970-01-01' + ue)::SMALLINT AS uyear,                -- UTC
+                   month(DATE '1970-01-01' + ue)::TINYINT AS umonth,
+                   t.art, t.alb
+            FROM b JOIN rt.tracks t USING (tid)
+            ORDER BY i""", {"tl": self.tidal_local})
+        for t in ("allp0", "zoff", "ioff"):
+            self.run(f"DROP TABLE rt.{t}")
 
     # ------------------------------------------------------- hidden artists --
     def find_artists(self, q, limit=12):
@@ -507,33 +682,39 @@ class Library:
     def set_hidden(self, keys, only=()):
         """Leave out every play of the given artists (artist keys "a:<name>"), including songs
         they're featured on; with `only`, also leave out everything not by (or featuring) those
-        artists. Then rebuild the indexes and clear all caches."""
+        artists. Then rebuild rt.act and clear all caches."""
         self.hidden = sorted(k for k in keys if self.is_artist_key(k))
         self.only = sorted(k for k in only if self.is_artist_key(k) and k not in self.hidden)
         names = {k[2:] for k in self.hidden}
         keep_names = {k[2:] for k in self.only}
-        drop = {tid for tid, c in enumerate(self.credits)
-                if (names and c & names) or (keep_names and not c & keep_names)}
-        keep = [i for i, p in enumerate(self.all_raw) if p[1] not in drop] if drop else range(len(self.all_raw))
-        self.raw = [self.all_raw[i] for i in keep]
-        self.extra = [self.all_extra[i] for i in keep]
-        self.how = bytearray(self.all_how[i] for i in keep)
-        self.lday = array.array("i", (self.all_lday[i] for i in keep))
-        self.ts = [p[0] for p in self.raw]
+        drop = sorted(tid for tid, c in enumerate(self.credits)
+                      if (names and c & names) or (keep_names and not c & keep_names))
+        # Plus, per person and over their dated plays in time order, ids for runs of one song / artist /
+        # album, listening sessions and album runs (see seq_query), for all plays and for 30 s or more,
+        # so the stats only have to group by them.
+        extra = ", ".join(f"s{m}.{x} AS {x}_{m // 1000}" for m in self.SEQ_KEPT[1:] for x in self.SEQ_COLS)
+        joins = " ".join(f"LEFT JOIN s{m} USING (i)" for m in self.SEQ_KEPT[1:])
+        ctes = "".join(f", s{m} AS ({self.seq_query(f'SELECT * FROM a WHERE ts <> 0 AND ms >= {m}')})"
+                       for m in self.SEQ_KEPT[1:])
+        nulls = ", ".join(["NULL"] * len(self.SEQ_COLS) * len(self.SEQ_KEPT))
+        self.run(f"""CREATE OR REPLACE TABLE rt.act AS
+            WITH a AS (SELECT * FROM rt.allp WHERE tid NOT IN (SELECT unnest($drop::INTEGER[]))),
+            s0 AS ({self.seq_query("SELECT * FROM a WHERE ts <> 0")}) {ctes}
+            SELECT s0.*, {extra} FROM s0 {joins}
+            UNION ALL
+            SELECT *, {nulls} FROM a WHERE ts = 0
+            ORDER BY i""", {"drop": drop})
+        self.run("CREATE INDEX act_tid ON rt.act (tid)")     # point lookups: one song's or artist's plays
         self.hidden_tracks = len(drop)
         self._activate()
 
     def _activate(self):
-        n = len(self.keys)
-        # per track: indices into raw (for the detail popup)
-        self.track_plays = [[] for _ in range(n)]
-        for i, p in enumerate(self.raw):
-            self.track_plays[p[1]].append(i)
+        # plays per track (to pick an album's cover, sort songs by how much they're played)
+        self.track_n = Counter({tid: n for tid, n in self.q("SELECT tid, count(*) FROM rt.act GROUP BY tid")})
 
         # who ever played what (for "discover")
         self.ever = {name: [set() for _ in self.people] for name in self.levels}
-        for p in self.raw:
-            tid, pid = p[1], p[2]
+        for pid, tid in self.q("SELECT DISTINCT pid, tid FROM rt.act"):
             for name, lvl in self.levels.items():
                 gid = lvl.of_track[tid]
                 if gid >= 0:
@@ -541,14 +722,11 @@ class Library:
 
         self.person_stats = [{"name": nm, "plays": 0, "first": None, "last": None, "last_ts": 0.0}
                              for nm in self.people]
-        for p in self.raw:
-            ps = self.person_stats[p[2]]
-            ps["plays"] += 1
-            if p[0]:
-                ps["first"] = ps["first"] or iso_day(p[0])
-                ps["last_ts"] = p[0]
-        for ps in self.person_stats:
-            ps["last"] = iso_day(ps["last_ts"]) if ps["last_ts"] else None
+        for pid, n, first, last in self.q("SELECT pid, count(*), min(ts) FILTER (WHERE ts <> 0), "
+                                          "max(ts) FILTER (WHERE ts <> 0) FROM rt.act GROUP BY pid"):
+            ps = self.person_stats[pid]
+            ps.update(plays=n, first=iso_day(first) if first else None, last=iso_day(last) if last else None,
+                      last_ts=last or 0.0)
 
         self.aggregate = lru_cache(maxsize=64)(self._aggregate)
         self.level_agg = lru_cache(maxsize=64)(self._level_agg)
@@ -560,14 +738,11 @@ class Library:
         self.match = lru_cache(maxsize=32)(self._match)
         self.extras = lru_cache(maxsize=16)(self._extras)
         self.lyrics_stats = lru_cache(maxsize=16)(self._lyrics_stats)
+        self.wrapped = lru_cache(maxsize=16)(self._wrapped)
         self._albums_key = None
+        self._meta = self._make_meta()
 
     # -------------------------------------------------------- aggregation --
-    def _span(self, lo_ts, hi_ts):
-        lo = bisect.bisect_left(self.ts, lo_ts) if lo_ts is not None else 0
-        hi = bisect.bisect_left(self.ts, hi_ts) if hi_ts is not None else len(self.ts)
-        return lo, hi
-
     def _aggregate(self, lo_ts, hi_ts, half_s=0.0, ref=0.0, minplay_ms=0):
         """{track_id: [record or None per person]} for plays in [lo_ts, hi_ts).
 
@@ -576,31 +751,27 @@ class Library:
         still count toward skips but not toward listening; a record with only
         those has PLAYS == 0 and is treated as "not played".
         """
-        lo, hi = self._span(lo_ts, hi_ts)
         k = math.log(2) / half_s if half_s else 0.0
         n_people = len(self.people)
         acc = {}
-        for t, tid, pid, src, ms, skipped, _, _ in self.raw[lo:hi]:
+        rows = self.q(f"""
+            SELECT tid, pid,
+                   coalesce(sum(ms) FILTER (WHERE src = 0 AND ms >= $m), 0),
+                   coalesce(sum(ms) FILTER (WHERE src = 1 AND ms >= $m), 0),
+                   coalesce(sum(ms) FILTER (WHERE src = 2 AND ms >= $m), 0),
+                   count(*) FILTER (WHERE ms >= $m),
+                   coalesce(sum(ms * exp(-$k * greatest($ref - ts, 0))) FILTER (WHERE ms >= $m), 0),
+                   min(ts) FILTER (WHERE ms >= $m), max(ts) FILTER (WHERE ms >= $m),
+                   coalesce(sum(skipped), 0), count(skipped)
+            FROM rt.act WHERE {self.frame(lo_ts, hi_ts)}
+            GROUP BY tid, pid ORDER BY min(i)""", {"m": minplay_ms, "k": k, "ref": float(ref)})
+        for tid, pid, s0, s1, s2, plays, score, first, last, skips, skip_n in rows:
             recs = acc.get(tid)
             if recs is None:
                 recs = acc[tid] = [None] * n_people
-            r = recs[pid]
-            if r is None:
-                r = recs[pid] = new_rec()
-            # skips are counted for every play: skipped plays are usually the short ones
-            if skipped is not None:
-                r[SKIP_N] += 1
-                r[SKIPS] += skipped
-            if ms < minplay_ms:
-                continue                               # too short to count as listening
-            r[src] += ms
-            r[PLAYS] += 1
-            if t < r[FIRST]:
-                r[FIRST] = t
-            r[LAST] = t                                # raw is sorted, so this is the latest
-            r[SCORE] += ms * math.exp(-k * max(ref - t, 0.0)) if k else ms
+            recs[pid] = [int(s0), int(s1), int(s2), plays, float(score),
+                         first if first is not None else math.inf, last or 0.0, int(skips), skip_n]
         return acc
-
     def _level_agg(self, level, lo_ts, hi_ts, half_s=0.0, ref=0.0, minplay_ms=0):
         """Like aggregate, grouped by level. Returns (recs by id, best track per id, track count per id)."""
         agg = self.aggregate(lo_ts, hi_ts, half_s, ref, minplay_ms)
@@ -861,28 +1032,26 @@ class Library:
         if not found:
             return None
         lvl, gid = found
-        selset = set(sel)
         lo_ts, hi_ts = day_to_ts(frm), day_to_ts(to, end=True)
         minplay_ms = minplay_s * 1000
-        idx = sorted(i for tid in lvl.members[gid] for i in self.track_plays[tid])
-        in_idx = [i for i in idx
-                  if self.raw[i][2] in selset and self.raw[i][0]
-                  and (lo_ts is None or self.raw[i][0] >= lo_ts) and (hi_ts is None or self.raw[i][0] < hi_ts)]
-        in_frame = [self.raw[i] for i in in_idx]
+        # the item's plays in the frame (uses the index on tid)
+        in_frame = self.q(f"""SELECT ts, tid, pid, src, ms, skipped, hour FROM rt.act
+                              WHERE tid IN {self.ids(lvl.members[gid])} AND pid IN {self.ids(sel)} AND ts <> 0
+                                AND {self.frame(lo_ts, hi_ts)} ORDER BY i""")
         plays = [p for p in in_frame if p[4] >= minplay_ms]   # skips still count from in_frame
         hours = [0] * 24                                     # plays per local hour of the day
-        for i in in_idx:
-            if self.raw[i][4] >= minplay_ms and self.how[i] != 255:
-                hours[self.how[i] % 24] += 1
+        for p in plays:
+            if p[6] is not None:
+                hours[p[6]] += 1
 
         per = {pid: {"pid": pid, "plays": 0, "ms": 0, "skips": 0, "skip_n": 0, "first": None, "last": None}
                for pid in sel}
         top = defaultdict(lambda: [0, 0])
-        for t, tid, pid, src, ms, skipped, _, _ in in_frame:
+        for t, tid, pid, src, ms, skipped, _ in in_frame:
             if skipped is not None:
                 per[pid]["skip_n"] += 1
                 per[pid]["skips"] += skipped
-        for t, tid, pid, src, ms, skipped, _, _ in plays:
+        for t, tid, pid, src, ms, skipped, _ in plays:
             p = per[pid]
             p["plays"] += 1
             p["ms"] += ms
@@ -941,7 +1110,6 @@ class Library:
             out["top"] = [{"key": self.keys[tid], "title": self.display[tid][1], "sub": self.display[tid][0],
                            "ms": ms, "plays": n} for tid, (ms, n) in ranked[:12]]
         return out
-
     # ------------------------------------------------------ compatibility --
     COMPAT_WEIGHTS = {"songs": 0.30, "artists": 0.25, "overlap": 0.20, "top": 0.15, "rhythm": 0.10}
 
@@ -1034,58 +1202,71 @@ class Library:
         size = {"month": 1, "quarter": 3, "half": 6}[unit]
         return d.replace(month=(d.month - 1) // size * size + 1, day=1).toordinal()
 
+    def _counted(self, lo_ts, hi_ts, sel, minplay_ms, cols="*"):
+        """SQL for the plays that count as listening: in the frame, by the selected people, dated,
+        and at least minplay_ms long."""
+        return (f"SELECT {cols} FROM rt.act WHERE pid IN {self.ids(sel)} AND {self.frame(lo_ts, hi_ts)} "
+                f"AND ts <> 0 AND ms >= {int(minplay_ms)}")
+
+    ERA_SQL = {"day": "ldate", "month": "date_trunc('month', ldate)::DATE",
+               "quarter": "date_trunc('quarter', ldate)::DATE", "year": "date_trunc('year', ldate)::DATE",
+               "half": "make_date(lyear, CASE WHEN lmonth <= 6 THEN 1 ELSE 7 END, 1)"}
+
     def _fun(self, lo_ts, hi_ts, sel, minplay_ms, era="month"):
         """Per person: highlights, badges and the top song of each period ("eras")."""
         era = era if era in self.ERA_UNITS else "month"
-        lo, hi = self._span(lo_ts, hi_ts)
-        selset = set(sel)
-        artist_of = self.levels["artist"].of_track
         art = self.levels["artist"]
-        st = {pid: {"ms": 0, "plays": 0, "tracks": Counter(), "artists": Counter(), "night": 0, "demon": 0, "morning": 0,
-                    "weekend": 0, "work": 0, "days": Counter(), "day_track": Counter(), "skips": 0, "skip_n": 0,
-                    "run": [None, 0], "streak": (0, None)} for pid in sel}
-        periods = defaultdict(Counter)                         # (person, first day of period) -> track -> ms
-        period_of = {}                                         # day -> first day of its period
-        for i in range(lo, hi):
-            t, tid, pid, src, ms, skipped, _, _ = self.raw[i]
-            if pid not in selset:
-                continue
-            s = st[pid]
-            if skipped is not None:
-                s["skip_n"] += 1
-                s["skips"] += skipped
-            if ms < minplay_ms or not t:
-                continue
-            s["ms"] += ms
-            s["plays"] += 1
-            s["tracks"][tid] += ms
-            s["artists"][artist_of[tid]] += ms
-            h = self.how[i]
-            if h != 255:
-                hour, wd = h % 24, h // 24
-                s["night"] += ms if hour < 5 else 0
-                s["demon"] += ms if hour < 3 else 0
-                s["morning"] += ms if 5 <= hour < 9 else 0
-                s["weekend"] += ms if wd >= 5 else 0
-                s["work"] += ms if wd < 5 and 9 <= hour < 17 else 0
-            day = self.lday[i]
-            if day:
-                s["days"][day] += ms
-                s["day_track"][(day, tid)] += 1
-                start = period_of.get(day)
-                if start is None:
-                    start = period_of[day] = self._era_start(day, era)
-                periods[(pid, start)][tid] += ms
-            run = s["run"]
-            run[1] = run[1] + 1 if run[0] == tid else 1
-            run[0] = tid
-            if run[1] > s["streak"][0]:
-                s["streak"] = (run[1], tid)
-
-        def song(tid, **extra):
-            artist, title = self.display[tid]
-            return {"key": self.keys[tid], "title": title, "sub": artist, "album": self.album_name[tid],
-                    "cover_key": self.keys[tid], **extra}
+        c = self._counted(lo_ts, hi_ts, sel, minplay_ms)
+        st = {pid: {"ms": 0, "plays": 0, "tracks": Counter(), "artists": Counter(), "night": 0, "demon": 0,
+                    "morning": 0, "weekend": 0, "work": 0, "days": Counter(), "skips": 0, "skip_n": 0,
+                    "streak": (0, None), "songs": 0, "n_artists": 0, "n_days": 0} for pid in sel}
+        for pid, skips, skip_n in self.q(f"SELECT pid, coalesce(sum(skipped), 0), count(skipped) FROM rt.act "
+                                         f"WHERE pid IN {self.ids(sel)} AND {self.frame(lo_ts, hi_ts)} GROUP BY pid"):
+            st[pid].update(skips=int(skips), skip_n=skip_n)
+        for pid, *v in self.q(f"""WITH c AS ({c})
+                SELECT pid, sum(ms), count(*),
+                       coalesce(sum(ms) FILTER (WHERE hour < 5), 0), coalesce(sum(ms) FILTER (WHERE hour < 3), 0),
+                       coalesce(sum(ms) FILTER (WHERE hour >= 5 AND hour < 9), 0),
+                       coalesce(sum(ms) FILTER (WHERE wd >= 5), 0),
+                       coalesce(sum(ms) FILTER (WHERE wd < 5 AND hour >= 9 AND hour < 17), 0),
+                       count(DISTINCT tid), count(DISTINCT art), count(DISTINCT lday)
+                FROM c GROUP BY pid"""):
+            st[pid].update(zip(("ms", "plays", "night", "demon", "morning", "weekend", "work", "songs", "n_artists",
+                                "n_days"), map(int, v)))
+        for pid, tid, ms in self.q(f"WITH c AS ({c}) SELECT pid, tid, sum(ms) FROM c GROUP BY pid, tid ORDER BY min(i)"):
+            st[pid]["tracks"][tid] = int(ms)
+        for pid, a, ms in self.q(f"WITH c AS ({c}) SELECT pid, art, sum(ms) FROM c GROUP BY pid, art ORDER BY min(i)"):
+            st[pid]["artists"][a] = int(ms)
+        for pid, day, ms in self.q(f"WITH c AS ({c}) SELECT pid, lday, sum(ms) FROM c GROUP BY pid, lday ORDER BY min(i)"):
+            st[pid]["days"][day] = int(ms)
+        # the longest run of one song in a row
+        for pid, n, tid in self.q(f"""WITH c AS ({self._seq(c, minplay_ms)}),
+                runs AS (SELECT pid, tid, count(*) AS n, min(i) AS f FROM c GROUP BY pid, run_tid, tid)
+                SELECT pid, n, tid FROM (SELECT *, row_number() OVER (PARTITION BY pid ORDER BY n DESC, f) AS rn FROM runs)
+                WHERE rn = 1"""):
+            st[pid]["streak"] = (n, tid)
+        # the day with the most plays of one song
+        repeat = {pid: (day, tid, n) for pid, day, tid, n in self.q(f"""WITH c AS ({c}),
+                g AS (SELECT pid, lday, tid, count(*) AS n, min(i) AS f FROM c GROUP BY ALL)
+                SELECT pid, lday, tid, n FROM (SELECT *, row_number() OVER (PARTITION BY pid ORDER BY n DESC, f) AS rn FROM g)
+                WHERE rn = 1""")}
+        best_days = {pid: s["days"].most_common(1)[0] for pid, s in st.items() if s["days"]}
+        on_best = {}
+        if best_days:
+            for pid, songs, tid in self.q(f"""WITH c AS ({c}),
+                    b AS (SELECT unnest($p) AS pid, unnest($d) AS lday),
+                    g AS (SELECT pid, tid, count(*) AS n, min(i) AS f FROM c JOIN b USING (pid, lday) GROUP BY pid, tid)
+                    SELECT pid, count(*) OVER (PARTITION BY pid), tid FROM g
+                    QUALIFY row_number() OVER (PARTITION BY pid ORDER BY n DESC, f) = 1""",
+                                          {"p": list(best_days), "d": [d for d, _ in best_days.values()]}):
+                on_best[pid] = (songs, tid)
+        eras = defaultdict(list)
+        for pid, start, tid, ms in self.q(f"""WITH c AS ({c}),
+                g AS (SELECT pid, {self.ERA_SQL[era]} AS start, tid, sum(ms) AS ms, min(i) AS f FROM c GROUP BY ALL)
+                SELECT pid, start, tid, ms FROM g
+                QUALIFY row_number() OVER (PARTITION BY pid, start ORDER BY ms DESC, f) = 1
+                ORDER BY pid, start"""):
+            eras[pid].append(self._song(tid, start=start.isoformat(), ms=int(ms)))
 
         def day_str(o):
             return datetime.fromordinal(o).strftime("%Y-%m-%d")
@@ -1097,11 +1278,11 @@ class Library:
             top_art = s["artists"].most_common(1)
             best_day = s["days"].most_common(1)
             stats = {
-                "plays": s["plays"], "songs": len(s["tracks"]),
+                "plays": s["plays"], "songs": s["songs"],
                 "night": s["night"] / total, "demon": s["demon"] / total, "morning": s["morning"] / total,
                 "weekend": s["weekend"] / total, "work": s["work"] / total,
                 "top10": sum(v for _, v in s["tracks"].most_common(10)) / total,
-                "variety": len(s["tracks"]) / max(s["plays"], 1),
+                "variety": s["songs"] / max(s["plays"], 1),
                 "top_artist": art.title[top_art[0][0]] if top_art else "",
                 "top_artist_share": top_art[0][1] / total if top_art else 0.0,
                 "streak": s["streak"][0],
@@ -1113,75 +1294,108 @@ class Library:
             badges = [{"id": b[0], "name": b[1], "emoji": b[2], "text": b[4](stats)}
                       for b in self.BADGES if s["plays"] and b[3](stats)]
             out = {
-                "pid": pid, "ms": s["ms"], "plays": s["plays"], "songs": len(s["tracks"]),
-                "artists": len(s["artists"]), "days": len(s["days"]),
-                "top_songs": [song(tid, ms=ms) for tid, ms in s["tracks"].most_common(5)],
+                "pid": pid, "ms": s["ms"], "plays": s["plays"], "songs": s["songs"],
+                "artists": s["n_artists"], "days": s["n_days"],
+                "top_songs": [self._song(tid, ms=ms) for tid, ms in s["tracks"].most_common(5)],
                 "top_artists": [{"key": art.keys[a], "title": art.title[a], "sub": "",
                                  "cover_key": self.keys[max(art.members[a], key=lambda t: s["tracks"].get(t, 0))],
                                  "ms": ms} for a, ms in s["artists"].most_common(5)],
                 "badges": badges, "stats": {k: v for k, v in stats.items() if not isinstance(v, str)},
                 "best_day": None, "repeat_day": None, "streak": None,
-                "eras": [song(periods[k].most_common(1)[0][0], start=day_str(k[1]),
-                              ms=periods[k].most_common(1)[0][1])
-                         for k in sorted(k for k in periods if k[0] == pid)],
+                "eras": eras[pid],
             }
             if best_day:
                 d0 = best_day[0][0]
-                day_songs = Counter({tid: n for (d, tid), n in s["day_track"].items() if d == d0})
-                out["best_day"] = {"date": day_str(d0), "ms": best_day[0][1],
-                                   "songs": sum(1 for _ in day_songs),
-                                   "top": song(day_songs.most_common(1)[0][0]) if day_songs else None}
-            if s["day_track"]:
-                (d1, tid), n = s["day_track"].most_common(1)[0]
-                out["repeat_day"] = song(tid, date=day_str(d1), plays=n)
+                songs, tid = on_best.get(pid, (0, None))
+                out["best_day"] = {"date": day_str(d0), "ms": best_day[0][1], "songs": songs,
+                                   "top": self._song(tid) if tid is not None else None}
+            if pid in repeat:
+                d1, tid, n = repeat[pid]
+                out["repeat_day"] = self._song(tid, date=day_str(d1), plays=n)
             if s["streak"][1] is not None and s["streak"][0] >= 2:
-                out["streak"] = song(s["streak"][1], len=s["streak"][0])
+                out["streak"] = self._song(s["streak"][1], len=s["streak"][0])
             people.append(out)
 
         return {"people": people, "era": era}
 
+    def sync_info(self, meta):
+        """Copy the music info looked up so far (MetaStore) into rt.tinfo, so SQL can join it.
+        Rebuilt when more songs have been looked up, at most every 10 seconds."""
+        with self.sync_lock:
+            if self.info_version is not None and (self.info_version == meta.version or
+                                                  time.time() - self.info_at < 10):
+                return
+            version = meta.version
+            cols = {"tid": [], "genre": [], "year": [], "d": [], "tc": []}
+            for tid in range(len(self.keys)):
+                m = meta.get(tid)
+                if not m:
+                    continue
+                try:
+                    year = int(m.get("year")) if m.get("year") else None
+                except (TypeError, ValueError):
+                    year = None
+                d, tc = m.get("duration_ms"), m.get("track_count")
+                cols["tid"].append(tid)
+                cols["genre"].append(m.get("genre") or None)
+                cols["year"].append(year)
+                cols["d"].append(int(d) if isinstance(d, (int, float)) and d else None)
+                cols["tc"].append(int(tc) if isinstance(tc, (int, float)) and tc else None)
+            cur = self.store.cursor()
+            cur.execute("BEGIN")
+            try:
+                cur.execute("DELETE FROM rt.tinfo")
+                if cols["tid"]:
+                    cur.execute("""INSERT INTO rt.tinfo SELECT unnest($tid), unnest($genre::VARCHAR[]),
+                                   unnest($year::INTEGER[]), unnest($d::BIGINT[]), unnest($tc::INTEGER[])""", cols)
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+            self.info_version, self.info_at = version, time.time()
+
     def music(self, lo_ts, hi_ts, sel, minplay_ms, meta):
         """Genres, decades and song lengths of the listening in a time frame, from the
         music info gathered so far (coverage tells how much of the listening that is)."""
-        lo, hi = self._span(lo_ts, hi_ts)
-        selset = set(sel)
-        info = {}
-        P = {pid: {"ms": 0, "known_g": 0, "known_y": 0, "genres": Counter(), "decades": Counter(),
-                   "genre_year": defaultdict(Counter), "age_ms": 0.0, "old_ms": 0, "year_ms": 0.0,
-                   "years": defaultdict(Counter), "len_n": 0, "len_sum": 0, "full": 0, "full_n": 0,
-                   "finished": {}, "tracks": Counter()} for pid in sel}
-        for i in range(lo, hi):
-            t, tid, pid, src, ms = self.raw[i][:5]
-            if pid not in selset or ms < minplay_ms or not t:
-                continue
-            if tid not in info:
-                info[tid] = meta.get(tid) or {}
-            m, q = info[tid], P[pid]
-            q["ms"] += ms
-            q["tracks"][tid] += 1
-            play_year = datetime.fromtimestamp(t, timezone.utc).year
-            if m.get("genre"):
-                q["known_g"] += ms
-                q["genres"][m["genre"]] += ms
-                q["genre_year"][play_year][m["genre"]] += ms
-            y = m.get("year")
-            if y and 1900 < y <= play_year + 1:
-                q["known_y"] += ms
-                q["decades"][y // 10 * 10] += ms
-                age = max(play_year - y, 0)
-                q["age_ms"] += age * ms
-                q["year_ms"] += y * ms
-                q["old_ms"] += ms if age >= 10 else 0
-                q["years"][y][tid] += 1
-            d = m.get("duration_ms")
-            if d and d >= 60000:
-                q["len_n"] += 1
-                q["len_sum"] += d
-                q["full_n"] += 1
-                if ms >= 0.9 * d:
-                    q["full"] += 1
-                    if tid not in q["finished"] or q["finished"][tid] < d:
-                        q["finished"][tid] = d
+        self.sync_info(meta)
+        c = f"""SELECT a.i, a.pid, a.tid, a.ms, a.uyear, f.genre, f.year, f.duration_ms AS d,
+                       (f.year > 1900 AND f.year <= a.uyear + 1) AS yv
+                FROM ({self._counted(lo_ts, hi_ts, sel, minplay_ms)}) a LEFT JOIN rt.tinfo f USING (tid)"""
+        P = {pid: {"ms": 0, "known_g": 0, "known_y": 0, "age_ms": 0, "year_ms": 0, "old_ms": 0, "len_n": 0,
+                   "len_sum": 0, "full": 0, "genres": Counter(), "decades": Counter(), "genre_year": defaultdict(Counter),
+                   "years": [], "finished": [], "tracks": Counter()} for pid in sel}
+        for pid, *v in self.q(f"""WITH c AS ({c})
+                SELECT pid, sum(ms), coalesce(sum(ms) FILTER (WHERE genre <> ''), 0),
+                       coalesce(sum(ms) FILTER (WHERE yv), 0),
+                       coalesce(sum(greatest(uyear - year, 0) * ms) FILTER (WHERE yv), 0),
+                       coalesce(sum(year * ms) FILTER (WHERE yv), 0),
+                       coalesce(sum(ms) FILTER (WHERE yv AND uyear - year >= 10), 0),
+                       count(*) FILTER (WHERE d >= 60000), coalesce(sum(d) FILTER (WHERE d >= 60000), 0),
+                       count(*) FILTER (WHERE d >= 60000 AND ms >= 0.9 * d)
+                FROM c GROUP BY pid"""):
+            P[pid].update(zip(("ms", "known_g", "known_y", "age_ms", "year_ms", "old_ms", "len_n", "len_sum", "full"),
+                              map(int, v)))
+        for pid, g, ms in self.q(f"WITH c AS ({c}) SELECT pid, genre, sum(ms) FROM c WHERE genre <> '' "
+                                 f"GROUP BY ALL ORDER BY min(i)"):
+            P[pid]["genres"][g] = int(ms)
+        for pid, y, g, ms in self.q(f"WITH c AS ({c}) SELECT pid, uyear, genre, sum(ms) FROM c WHERE genre <> '' "
+                                    f"GROUP BY ALL ORDER BY min(i)"):
+            P[pid]["genre_year"][y][g] = int(ms)
+        for pid, dec, ms in self.q(f"WITH c AS ({c}) SELECT pid, year // 10 * 10, sum(ms) FROM c WHERE yv "
+                                   f"GROUP BY ALL ORDER BY min(i)"):
+            P[pid]["decades"][dec] = int(ms)
+        for pid, y, n, tid in self.q(f"""WITH c AS ({c}),
+                g AS (SELECT pid, year, tid, count(*) AS n, min(i) AS f FROM c WHERE yv GROUP BY ALL)
+                SELECT pid, year, sum(n) OVER (PARTITION BY pid, year), tid FROM g
+                QUALIFY row_number() OVER (PARTITION BY pid, year ORDER BY n DESC, f) = 1 ORDER BY pid, year"""):
+            P[pid]["years"].append((y, int(n), tid))
+        for pid, tid, n in self.q(f"WITH c AS ({c}) SELECT pid, tid, count(*) FROM c GROUP BY ALL"):
+            P[pid]["tracks"][tid] = n
+        for pid, tid, d in self.q(f"""WITH c AS ({c}),
+                g AS (SELECT pid, tid, max(d) AS d, min(i) AS f FROM c WHERE d >= 60000 AND ms >= 0.9 * d GROUP BY ALL)
+                SELECT pid, tid, d FROM g QUALIFY row_number() OVER (PARTITION BY pid ORDER BY d DESC, f) <= 5
+                ORDER BY pid, d DESC, f"""):
+            P[pid]["finished"].append((tid, int(d)))
         people = []
         for pid in sel:
             q = P[pid]
@@ -1191,15 +1405,12 @@ class Library:
             top_genres = [g["genre"] for g in genres[:6]]
             by_year = []
             for year in sorted(q["genre_year"]):
-                c = q["genre_year"][year]
-                ysum = sum(c.values()) or 1
-                by_year.append({"year": year, "top": c.most_common(1)[0][0],
-                                "shares": {g: c[g] / ysum for g in top_genres if c[g]}})
-            yrs = sorted(q["years"])
-            pick = lambda y: max(q["years"][y].items(), key=lambda kv: kv[1])[0]
-            oldest = next((self._song(pick(y), year=y) for y in yrs if sum(q["years"][y].values()) >= 3), None)
-            newest = next((self._song(pick(y), year=y) for y in reversed(yrs) if sum(q["years"][y].values()) >= 3), None)
-            longest = sorted(q["finished"].items(), key=lambda kv: -kv[1])[:5]
+                c_ = q["genre_year"][year]
+                ysum = sum(c_.values()) or 1
+                by_year.append({"year": year, "top": c_.most_common(1)[0][0],
+                                "shares": {g: c_[g] / ysum for g in top_genres if c_[g]}})
+            oldest = next((self._song(tid, year=y) for y, n, tid in q["years"] if n >= 3), None)
+            newest = next((self._song(tid, year=y) for y, n, tid in reversed(q["years"]) if n >= 3), None)
             people.append({
                 "pid": pid, "coverage_genre": q["known_g"] / tot, "coverage_year": q["known_y"] / tot,
                 "genres": genres, "genre_years": by_year,
@@ -1209,8 +1420,8 @@ class Library:
                 "old_share": q["old_ms"] / ky if q["known_y"] else None,
                 "oldest": oldest, "newest": newest,
                 "avg_len_ms": q["len_sum"] / q["len_n"] if q["len_n"] else None,
-                "patience": q["full"] / q["full_n"] if q["full_n"] else None, "len_n": q["full_n"],
-                "longest_finished": [self._song(tid, duration_ms=d, plays=q["tracks"][tid]) for tid, d in longest],
+                "patience": q["full"] / q["len_n"] if q["len_n"] else None, "len_n": q["len_n"],
+                "longest_finished": [self._song(tid, duration_ms=d, plays=q["tracks"][tid]) for tid, d in q["finished"]],
             })
         return {"people": people, "progress": meta.progress()}
 
@@ -1221,8 +1432,6 @@ class Library:
         key = (lo_ts, hi_ts, sel, minplay_ms, meta.progress()["looked_up"])
         if getattr(self, "_albums_key", None) == key:
             return self._albums_val
-        lo, hi = self._span(lo_ts, hi_ts)
-        selset = set(sel)
         alb, art = self.levels["album"], self.levels["artist"]
         # album size: the track count from music info, or at least the different songs anyone played
         size = {}
@@ -1231,46 +1440,43 @@ class Library:
             size[gid] = max(max(known, default=0), len(members))
 
         def album_item(gid, **extra):
-            tid = max(alb.members[gid], key=lambda t: len(self.track_plays[t]))
+            tid = max(alb.members[gid], key=lambda t: self.track_n[t])
             return {"key": alb.keys[gid], "title": alb.title[gid], "sub": alb.sub[gid], "cover_key": self.keys[tid],
                     "size": size[gid], **extra}
 
+        c = self._counted(lo_ts, hi_ts, sel, minplay_ms)
+        # listening runs through one album: the same album as the play before, at most 30 minutes later
+        # (a song without an album in between ends the run without counting it); only runs of 4+ songs matter
+        end = f"{float(hi_ts)!r}::DOUBLE" if hi_ts is not None else "'inf'::DOUBLE"
+        runs_by = defaultdict(list)
+        for pid, g, distinct in self.q(f"""WITH c AS ({self._seq(c, minplay_ms)})
+                SELECT pid, alb, count(DISTINCT tid) FROM c WHERE alb IS NOT NULL GROUP BY pid, arun, alb
+                HAVING count(DISTINCT tid) >= 4 AND NOT coalesce(arg_max(acut, i) < {end}, FALSE) ORDER BY min(i)"""):
+            runs_by[pid].append((g, distinct))
+        plays_by = defaultdict(lambda: defaultdict(Counter))
+        for pid, g, tid, n in self.q(f"WITH c AS ({c}) SELECT pid, alb, tid, count(*) FROM c WHERE alb IS NOT NULL "
+                                     f"GROUP BY ALL ORDER BY min(i)"):
+            plays_by[pid][g][tid] = n
+
         people = []
         for pid in sel:
-            plays = defaultdict(Counter)                   # album -> track -> plays
+            plays = plays_by[pid]                          # album -> track -> plays
             runs = Counter()
-            run_album, run_tracks, run_last = None, set(), 0.0
-            for i in range(lo, hi):
-                t, tid, p, src, ms = self.raw[i][:5]
-                if p != pid or ms < minplay_ms or not t:
-                    continue
-                gid = alb.of_track[tid]
-                if gid < 0:
-                    run_album = None
-                    continue
-                plays[gid][tid] += 1
-                if gid == run_album and t - run_last <= 1800:
-                    run_tracks.add(tid)
-                else:
-                    if run_album is not None and len(run_tracks) >= max(4, 0.6 * size[run_album]):
-                        runs[run_album] += 1
-                    run_album, run_tracks = gid, {tid}
-                run_last = t
-            if run_album is not None and len(run_tracks) >= max(4, 0.6 * size[run_album]):
-                runs[run_album] += 1
-
+            for g, distinct in runs_by[pid]:
+                if distinct >= max(4, 0.6 * size[g]):
+                    runs[g] += 1
             whole = [album_item(g, times=n, plays=sum(plays[g].values())) for g, n in runs.most_common(30)]
             complete, one, deep = [], [], []
-            for g, c in plays.items():
-                n, distinct, top_tid = sum(c.values()), len(c), c.most_common(1)[0][0]
-                top_share = c[top_tid] / n
+            for g, c_ in plays.items():
+                n, distinct, top_tid = sum(c_.values()), len(c_), c_.most_common(1)[0][0]
+                top_share = c_[top_tid] / n
                 if size[g] >= 5 and distinct / size[g] >= 0.8 and n >= 10:
                     complete.append((distinct / size[g], n, album_item(g, heard=distinct, plays=n)))
                 if n >= 15 and size[g] >= 4 and top_share >= 0.85:
                     artist, title = self.display[top_tid]
                     one.append((n, album_item(g, plays=n, share=round(top_share, 3), song=title, song_key=self.keys[top_tid])))
                 if distinct >= 5:
-                    ent = -sum((v / n) * math.log(v / n) for v in c.values()) / math.log(distinct)
+                    ent = -sum((v / n) * math.log(v / n) for v in c_.values()) / math.log(distinct)
                     deep.append((distinct * ent, album_item(g, heard=distinct, plays=n, top_share=round(top_share, 3),
                                                             evenness=round(ent, 3))))
             complete.sort(key=lambda x: (-x[0], -x[1]))
@@ -1320,7 +1526,6 @@ class Library:
                 twists[out] = [x[1] for x in found[:40]]
         self._albums_key, self._albums_val = key, {"people": people, "twists": twists}
         return self._albums_val
-
     # -------------------------------------------------------- more angles --
     XMAS = re.compile(r"christmas|xmas|santa|jingle|sleigh|mistletoe|rudolph|navidad|weihnacht|craciun|crăciun|"
                       r"noel|noël|feliz navidad|holly jolly|let it snow|silent night|o holy night|frosty|"
@@ -1346,247 +1551,254 @@ class Library:
         return {"key": self.keys[tid], "title": title, "sub": artist, "album": self.album_name[tid],
                 "cover_key": self.keys[tid], **extra}
 
+    def _buckets(self, c_sql, bucket_sql, sig=(3, 0.2, 1.5, 30), top_n=20, clock=False):
+        """Plays grouped into buckets (seasons, weekdays, blocks of the day, devices), per person and
+        bucket: the plays, the top artist, the "signature" songs (played unusually often in that bucket,
+        as in _signature) and the most played songs. c_sql: the counted plays. clock=True: the top
+        artist by listening time and ties broken like the clock always did (higher song id first)."""
+        min_n, own_min, lift_min, limit = sig
+        pre = f"""WITH c AS ({c_sql}),
+            tot AS (SELECT pid, tid, count(*) AS n FROM c GROUP BY ALL),
+            alln AS (SELECT pid, count(*) AS an FROM c GROUP BY pid),
+            bc AS (SELECT pid, {bucket_sql} AS b, tid, count(*) AS nb, min(i) AS f FROM c
+                   WHERE ({bucket_sql}) IS NOT NULL GROUP BY ALL),
+            bn AS (SELECT pid, b, sum(nb) AS bn FROM bc GROUP BY ALL)"""
+        out = defaultdict(lambda: {"plays": 0, "artist": None, "sig": [], "top": []})
+        for pid, b, n in self.q(pre + " SELECT pid, b, bn FROM bn"):
+            out[(pid, b)]["plays"] = int(n)
+        for pid, b, tid, nb, n, own in self.q(pre + f"""
+                , s AS (SELECT bc.pid, bc.b, bc.tid, nb, tot.n, nb / tot.n AS own,
+                               (nb / tot.n) / (bn.bn / alln.an) AS lift
+                        FROM bc JOIN tot USING (pid, tid) JOIN bn USING (pid, b) JOIN alln USING (pid))
+                SELECT pid, b, tid, nb, n, own FROM s
+                WHERE nb >= {min_n} AND own >= {own_min} AND lift >= {lift_min}
+                QUALIFY row_number() OVER (PARTITION BY pid, b ORDER BY nb * least(lift, 6.0) DESC, tid DESC) <= {limit}
+                ORDER BY pid, b, nb * least(lift, 6.0) DESC, tid DESC"""):
+            out[(pid, b)]["sig"].append((tid, nb, n, own))
+        order = "nb DESC, tid DESC" if clock else "nb DESC, f"
+        for pid, b, tid, nb in self.q(pre + f""" SELECT pid, b, tid, nb FROM bc
+                QUALIFY row_number() OVER (PARTITION BY pid, b ORDER BY {order}) <= {top_n}
+                ORDER BY pid, b, {order}"""):
+            out[(pid, b)]["top"].append((tid, nb))
+        measure = "sum(ms)" if clock else "count(*)"
+        for pid, b, a in self.q(f"""WITH c AS ({c_sql}),
+                g AS (SELECT pid, {bucket_sql} AS b, art, {measure} AS v, min(i) AS f FROM c
+                      WHERE ({bucket_sql}) IS NOT NULL GROUP BY ALL)
+                SELECT pid, b, art FROM g QUALIFY row_number() OVER (PARTITION BY pid, b ORDER BY v DESC, f) = 1"""):
+            out[(pid, b)]["artist"] = a
+        return out
+
+    def _bucket_songs(self, x):
+        return ([self._song(tid, plays_here=nb, plays=n, own=round(own, 3)) for tid, nb, n, own in x["sig"]],
+                [self._song(tid, plays_here=nb) for tid, nb in x["top"]])
+
     def _more(self, lo_ts, hi_ts, sel, minplay_ms):
         """Sessions, seasons, weekdays, Christmas, chosen vs served, devices, trips,
         love-hate songs (in the time frame) and milestones (whole history)."""
-        lo, hi = self._span(lo_ts, hi_ts)
-        selset = set(sel)
-        artist_of = self.levels["artist"].of_track
         art = self.levels["artist"]
-        P = {pid: {"idx": [], "totals": Counter(), "season": [Counter() for _ in range(4)],
-                   "wday": [Counter() for _ in range(7)], "friday": Counter(), "modes": Counter(),
-                   "mode_tracks": defaultdict(Counter), "devices": Counter(), "dev_tracks": defaultdict(Counter),
-                   "places": defaultdict(lambda: [0, 0, math.inf, 0.0, Counter(), set()]),
-                   "skips": Counter(), "skip_n": Counter(), "months": defaultdict(set), "xmas": defaultdict(list)}
-             for pid in sel}
-        month_of = {}
-        for i in range(lo, hi):
-            t, tid, pid, src, ms, skipped, place, _ = self.raw[i]
-            if pid not in selset or not t:
-                continue
-            q = P[pid]
-            if skipped is not None:
-                q["skip_n"][tid] += 1
-                q["skips"][tid] += skipped
-            if ms < minplay_ms:
-                continue
-            q["idx"].append(i)
-            q["totals"][tid] += 1
-            day = self.lday[i]
-            mo = month_of.get(day)
-            if mo is None:
-                d = datetime.fromordinal(day) if day else datetime.fromtimestamp(t, timezone.utc)
-                mo = month_of[day] = (d.year, d.month)
-            q["months"][tid].add(mo)
-            q["season"][(mo[1] % 12) // 3][tid] += 1
-            h = self.how[i]
-            if h != 255:
-                wd, hour = h // 24, h % 24
-                q["wday"][wd][tid] += 1
-                if (wd == 4 and hour >= 18) or (wd == 5 and hour < 4):
-                    q["friday"][tid] += 1
-            mode, device = self.extra[i]
-            if mode:
-                q["modes"][mode] += ms
-                q["mode_tracks"][mode][tid] += 1
-            if device:
-                q["devices"][device] += ms
-                q["dev_tracks"][device][tid] += 1
-            if place:
-                pl = q["places"][place]
-                pl[0] += ms
-                pl[1] += 1
-                pl[2] = min(pl[2], t)
-                pl[3] = max(pl[3], t)
-                pl[4][tid] += ms
-                pl[5].add(day)
-            title, album = self.display[tid][1], self.album_name[tid] or ""
-            if self.XMAS.search(title) or self.XMAS.search(album):
-                q["xmas"][mo[0]].append((t, tid))
+        c = self._counted(lo_ts, hi_ts, sel, minplay_ms)
+        people = {pid: {"pid": pid, "plays": 0} for pid in sel}
+        for pid, n in self.q(f"WITH c AS ({c}) SELECT pid, count(*) FROM c GROUP BY pid"):
+            people[pid]["plays"] = n
 
-        people = []
+        # sessions: a gap of 30+ minutes starts a new one
+        sess = f"""WITH s AS ({self._seq(c, minplay_ms)}),
+            ss AS (SELECT pid, sid, min(ts) AS start, max(ts) AS stop, count(*) AS n, sum(ms) AS ms,
+                          arg_min(tid, i) AS first, arg_max(tid, i) AS last, min(i) AS f FROM s GROUP BY pid, sid)"""
+        info = {pid: {"count": 0, "lengths": [], "multi": 0, "longest": None} for pid in sel}
+        for pid, count, lengths, multi in self.q(sess + " SELECT pid, count(*), list_sort(list(ms)), "
+                                                       "count(*) FILTER (WHERE n >= 2) FROM ss GROUP BY pid"):
+            info[pid].update(count=count, lengths=lengths, multi=multi)
+        for pid, sid, start, stop, n, ms, tid in self.q(sess + """
+                , lg AS (SELECT * FROM ss QUALIFY row_number() OVER (PARTITION BY pid ORDER BY ms DESC, f) = 1),
+                tt AS (SELECT s.pid, s.tid, count(*) AS k, min(s.i) AS f FROM s JOIN lg USING (pid, sid) GROUP BY ALL)
+                SELECT lg.pid, lg.sid, lg.start, lg.stop, lg.n, lg.ms, tt.tid FROM lg JOIN tt USING (pid)
+                QUALIFY row_number() OVER (PARTITION BY lg.pid ORDER BY tt.k DESC, tt.f) = 1"""):
+            info[pid]["longest"] = {"start": iso_day(start), "start_ts": start, "end_ts": stop, "ms": int(ms),
+                                    "songs": n, "top": self._song(tid)}
+        ends = defaultdict(lambda: {"openers": [], "closers": []})
+        for kind, col in (("openers", "first"), ("closers", "last")):
+            for pid, tid, k in self.q(sess + f""" SELECT pid, {col}, count(*) AS k FROM ss WHERE n >= 2 GROUP BY pid, {col}
+                    HAVING count(*) >= 2
+                    QUALIFY row_number() OVER (PARTITION BY pid ORDER BY count(*) DESC, min(f)) <= 30
+                    ORDER BY pid, k DESC, min(f)"""):
+                ends[pid][kind].append(self._song(tid, times=k, of=info[pid]["multi"]))
         for pid in sel:
-            q = P[pid]
-            idx, totals = q["idx"], q["totals"]
-            all_n = len(idx)
-            out = {"pid": pid, "plays": all_n}
-
-            # sessions: a gap of 30+ minutes starts a new one
-            sessions, cur = [], None
-            for i in idx:
-                t, tid, ms = self.raw[i][0], self.raw[i][1], self.raw[i][4]
-                if cur and t - cur["end"] <= 1800:
-                    cur["end"] = t
-                    cur["n"] += 1
-                    cur["ms"] += ms
-                    cur["last"] = tid
-                    cur["tracks"][tid] += 1
-                else:
-                    cur = {"start": t, "end": t, "n": 1, "ms": ms, "first": tid, "last": tid, "tracks": Counter({tid: 1})}
-                    sessions.append(cur)
-            multi = [x for x in sessions if x["n"] >= 2]
-            openers = Counter(x["first"] for x in multi)
-            closers = Counter(x["last"] for x in multi)
-            longest = max(sessions, key=lambda x: x["ms"], default=None)
-            lengths = sorted(x["ms"] for x in sessions)
-            out["sessions"] = {
-                "count": len(sessions), "median_ms": lengths[len(lengths) // 2] if lengths else 0,
-                "avg_songs": round(all_n / len(sessions), 1) if sessions else 0,
-                "openers": [self._song(tid, times=n, of=len(multi)) for tid, n in openers.most_common(30) if n >= 2],
-                "closers": [self._song(tid, times=n, of=len(multi)) for tid, n in closers.most_common(30) if n >= 2],
-                "longest": {"start": iso_day(longest["start"]), "start_ts": longest["start"], "end_ts": longest["end"],
-                            "ms": longest["ms"], "songs": longest["n"],
-                            "top": self._song(longest["tracks"].most_common(1)[0][0])} if longest else None,
+            x, p = info[pid], people[pid]
+            lengths = x["lengths"]
+            p["sessions"] = {
+                "count": x["count"], "median_ms": int(lengths[len(lengths) // 2]) if lengths else 0,
+                "avg_songs": round(p["plays"] / x["count"], 1) if x["count"] else 0,
+                "openers": ends[pid]["openers"], "closers": ends[pid]["closers"], "longest": x["longest"],
             }
 
-            # seasons and weekdays: share, top artist, signature songs
-            def buckets(counters, names):
-                res = []
-                for c, (bid, name, emoji) in zip(counters, names):
-                    n_b = sum(c.values())
-                    top_art = Counter()
-                    for tid, n in c.items():
-                        top_art[artist_of[tid]] += n
-                    a = top_art.most_common(1)
-                    res.append({"id": bid, "name": name, "emoji": emoji, "plays": n_b,
-                                "share": n_b / all_n if all_n else 0.0, "artist": art.title[a[0][0]] if a else None,
-                                "signature": self._signature(c, totals, n_b, all_n),
-                                "top": [self._song(tid, plays_here=n) for tid, n in c.most_common(20)]})
-                return res
-            out["seasons"] = buckets(q["season"], self.SEASONS)
-            days = [(d.lower(), d, e) for d, e in zip(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
-                                                        "Saturday", "Sunday"), ("😩", "🌀", "🐪", "⏳", "🎉", "🛋️", "☁️"))]
-            out["weekdays"] = buckets(q["wday"], days)
-            fri_n = sum(q["friday"].values())
-            fri = self._signature(q["friday"], totals, fri_n, all_n, min_n=2, own_min=0.15, lift_min=1.3, limit=30)
-            out["friday"] = fri or [self._song(tid, plays_here=n) for tid, n in q["friday"].most_common(10)]
+        # seasons and weekdays: share, top artist, signature songs
+        def buckets(stats, pid, names):
+            res = []
+            for b, (bid, name, emoji) in enumerate(names):
+                x = stats[(pid, b)]
+                all_n = people[pid]["plays"]
+                sig, top = self._bucket_songs(x)
+                res.append({"id": bid, "name": name, "emoji": emoji, "plays": x["plays"],
+                            "share": x["plays"] / all_n if all_n else 0.0,
+                            "artist": art.title[x["artist"]] if x["artist"] is not None else None,
+                            "signature": sig, "top": top})
+            return res
+        seasons = self._buckets(c, "(lmonth % 12) // 3")
+        weekdays = self._buckets(c, "wd")
+        friday = self._buckets(c, "CASE WHEN (wd = 4 AND hour >= 18) OR (wd = 5 AND hour < 4) THEN 0 END",
+                               sig=(2, 0.15, 1.3, 30), top_n=10)
+        days = [(d.lower(), d, e) for d, e in zip(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                                                    "Saturday", "Sunday"), ("😩", "🌀", "🐪", "⏳", "🎉", "🛋️", "☁️"))]
+        for pid in sel:
+            people[pid]["seasons"] = buckets(seasons, pid, self.SEASONS)
+            people[pid]["weekdays"] = buckets(weekdays, pid, days)
+            sig, top = self._bucket_songs(friday[(pid, 0)])
+            people[pid]["friday"] = sig or top
 
-            # Christmas: when it starts each year
-            xm = []
-            for year, plays in sorted(q["xmas"].items()):
-                autumn = [p for p in plays if datetime.fromtimestamp(p[0], timezone.utc).month >= 9]
-                if not autumn:
+        # Christmas: when it starts each year
+        xm = defaultdict(list)
+        for pid, year, n, first, tid in self.q(f"""WITH c AS ({c}),
+                x AS (SELECT c.* FROM c JOIN rt.tracks t USING (tid) WHERE t.xmas),
+                y AS (SELECT pid, lyear, count(*) AS n, min(ts) FILTER (WHERE umonth >= 9) AS first FROM x GROUP BY ALL),
+                k AS (SELECT pid, lyear, tid, count(*) AS k, min(i) AS f FROM x GROUP BY ALL)
+                SELECT y.pid, y.lyear, y.n, y.first, k.tid FROM y JOIN k USING (pid, lyear)
+                WHERE y.first IS NOT NULL
+                QUALIFY row_number() OVER (PARTITION BY y.pid, y.lyear ORDER BY k.k DESC, k.f) = 1
+                ORDER BY y.pid, y.lyear"""):
+            xm[pid].append({"year": year, "first": iso_day(first), "plays": n, "top": self._song(tid)})
+        for pid in sel:
+            people[pid]["christmas"] = xm[pid]
+
+        # chosen vs served
+        mode_ms = defaultdict(Counter)
+        for pid, mode, ms in self.q(f"WITH c AS ({c}) SELECT pid, mode, sum(ms) FROM c WHERE mode IS NOT NULL "
+                                    f"GROUP BY ALL ORDER BY min(i)"):
+            mode_ms[pid][mode] = int(ms)
+        picked, served, has_picked = defaultdict(list), defaultdict(list), set()
+        for pid, tid, pk, sv, n, fp, fs in self.q(f"""WITH c AS ({c})
+                SELECT pid, tid, count(*) FILTER (WHERE mode = 'picked'),
+                       count(*) FILTER (WHERE mode IN ('shuffle', 'autoplay', 'flow')), count(*),
+                       min(i) FILTER (WHERE mode = 'picked'),
+                       -- served songs are listed shuffle first, then autoplay, then flow, each in order of first play
+                       coalesce(min(i) FILTER (WHERE mode = 'shuffle'),
+                                (1::BIGINT << 40) + min(i) FILTER (WHERE mode = 'autoplay'),
+                                (2::BIGINT << 40) + min(i) FILTER (WHERE mode = 'flow'))
+                FROM c GROUP BY ALL"""):
+            if pk:
+                has_picked.add(pid)
+                picked[pid].append((-pk, fp, tid, pk, n))
+            if sv:
+                served[pid].append((-sv, fs, tid, sv, n, pk))
+        for pid in sel:
+            total = sum(mode_ms[pid].values())
+            pk = sorted(picked[pid])[:200]
+            sv = sorted(served[pid])[:300]
+            people[pid]["modes"] = {
+                "share": {m: mode_ms[pid][m] / total for m in MODES} if total else {},
+                "known": total, "has_picked": pid in has_picked,
+                "picked": [self._song(tid, plays_here=k, plays=n, own=round(k / n, 3))
+                           for _, _, tid, k, n in pk if k >= 3 and k / n >= 0.5][:30],
+                "served": [self._song(tid, plays_here=k, plays=n, own=round(k / n, 3))
+                           for _, _, tid, k, n, p in sv if k >= 3 and k / n >= 0.8 and p == 0][:30],
+            }
+
+        # devices
+        dev_ms = defaultdict(Counter)
+        for pid, d, ms in self.q(f"WITH c AS ({c}) SELECT pid, device, sum(ms) FROM c WHERE device IS NOT NULL "
+                                 f"GROUP BY ALL ORDER BY min(i)"):
+            dev_ms[pid][d] = int(ms)
+        devices = self._buckets(c, "device", sig=(3, 0.2, 1.5, 20), top_n=10)
+        for pid in sel:
+            total = sum(dev_ms[pid].values())
+            out = []
+            for d in DEVICES if total else ():
+                if not dev_ms[pid][d]:
                     continue
-                c = Counter(tid for _, tid in plays)
-                xm.append({"year": year, "first": iso_day(min(p[0] for p in autumn)), "plays": len(plays),
-                           "top": self._song(c.most_common(1)[0][0])})
-            out["christmas"] = xm
+                sig, top = self._bucket_songs(devices[(pid, d)])
+                out.append({"id": d, "share": dev_ms[pid][d] / total, "ms": dev_ms[pid][d],
+                            "signature": sig if len(dev_ms[pid]) > 1 else [], "top": top})
+            people[pid]["devices"] = out
 
-            # chosen vs served
-            mode_ms = sum(q["modes"].values())
-            picked, served = q["mode_tracks"]["picked"], Counter()
-            for m in ("shuffle", "autoplay", "flow"):
-                served.update(q["mode_tracks"][m])
-            out["modes"] = {
-                "share": {m: q["modes"][m] / mode_ms for m in MODES} if mode_ms else {},
-                "known": mode_ms, "has_picked": bool(picked),
-                "picked": [self._song(tid, plays_here=n, plays=totals[tid], own=round(n / totals[tid], 3))
-                           for tid, n in picked.most_common(200) if n >= 3 and n / totals[tid] >= 0.5][:30],
-                "served": [self._song(tid, plays_here=n, plays=totals[tid], own=round(n / totals[tid], 3))
-                           for tid, n in served.most_common(300)
-                           if n >= 3 and n / totals[tid] >= 0.8 and picked[tid] == 0][:30],
-            }
+        # places (the page decides which one is home, after merging country codes and names)
+        places = defaultdict(list)
+        tops = defaultdict(list)
+        for pid, pl, tid, ms in self.q(f"""WITH c AS ({c}),
+                g AS (SELECT pid, place, tid, sum(ms) AS ms, min(i) AS f FROM c WHERE place <> '' GROUP BY ALL)
+                SELECT pid, place, tid, ms FROM g QUALIFY row_number() OVER (PARTITION BY pid, place ORDER BY ms DESC, f) <= 5
+                ORDER BY pid, place, ms DESC, f"""):
+            tops[(pid, pl)].append(self._song(tid, ms=int(ms)))
+        for pid, pl, ms, n, first, last, days_n in self.q(f"""WITH c AS ({c})
+                SELECT pid, place, sum(ms), count(*), min(ts), max(ts), count(DISTINCT lday) FROM c WHERE place <> ''
+                GROUP BY ALL ORDER BY sum(ms) DESC, min(i)"""):
+            if len(places[pid]) < 15:
+                places[pid].append({"place": pl, "ms": int(ms), "plays": n, "first": iso_day(first), "last": iso_day(last),
+                                    "days": days_n, "top": tops[(pid, pl)]})
+        for pid in sel:
+            people[pid]["places"] = places[pid]
 
-            # devices
-            dev_ms = sum(q["devices"].values())
-            out["devices"] = [{"id": d, "share": q["devices"][d] / dev_ms, "ms": q["devices"][d],
-                               "signature": self._signature(q["dev_tracks"][d], totals, sum(q["dev_tracks"][d].values()),
-                                                            all_n, limit=20) if len(q["devices"]) > 1 else [],
-                               "top": [self._song(tid, plays_here=n) for tid, n in q["dev_tracks"][d].most_common(10)]}
-                              for d in DEVICES if q["devices"][d]] if dev_ms else []
-
-            # places (the page decides which one is home, after merging country codes and names)
-            out["places"] = sorted(({"place": pl, "ms": v[0], "plays": v[1], "first": iso_day(v[2]), "last": iso_day(v[3]),
-                                     "days": len(v[5]), "top": [self._song(tid, ms=ms) for tid, ms in v[4].most_common(5)]}
-                                    for pl, v in q["places"].items()), key=lambda x: -x["ms"])[:15]
-
-            # love-hate: skipped a lot, played anyway, across months
-            lh = []
-            for tid, n_skip in q["skip_n"].items():
-                rate = q["skips"][tid] / n_skip
-                if n_skip >= 10 and rate >= 0.35 and totals[tid] >= 5 and len(q["months"][tid]) >= 2:
-                    lh.append((q["skips"][tid] * totals[tid], self._song(tid, skips=q["skips"][tid], skip_n=n_skip,
-                                                                      rate=round(rate, 3), plays=totals[tid],
-                                                                      months=len(q["months"][tid]))))
-            lh.sort(key=lambda x: x[0], reverse=True)
-            out["lovehate"] = [x for _, x in lh[:30]]
-            people.append(out)
+        # love-hate: skipped a lot, played anyway, across months
+        lh = defaultdict(list)
+        for pid, tid, skips, n_skip, plays, months in self.q(f"""
+                WITH k AS (SELECT pid, tid, sum(skipped) AS skips, count(skipped) AS n_skip, min(i) AS f FROM rt.act
+                           WHERE pid IN {self.ids(sel)} AND {self.frame(lo_ts, hi_ts)} AND ts <> 0 AND skipped IS NOT NULL
+                           GROUP BY ALL),
+                c AS ({c}),
+                t AS (SELECT pid, tid, count(*) AS plays, count(DISTINCT lym) AS months FROM c GROUP BY ALL)
+                SELECT pid, tid, skips, n_skip, plays, months FROM k JOIN t USING (pid, tid)
+                WHERE n_skip >= 10 AND skips / n_skip >= 0.35 AND plays >= 5 AND months >= 2
+                ORDER BY pid, skips * plays DESC, f"""):
+            if len(lh[pid]) < 30:
+                lh[pid].append(self._song(tid, skips=int(skips), skip_n=n_skip, rate=round(int(skips) / n_skip, 3),
+                                          plays=plays, months=months))
+        for pid in sel:
+            people[pid]["lovehate"] = lh[pid]
 
         # milestones over the whole history
         marks_n = (1, 100, 1000, 10000, 50000, 100000, 250000, 500000)
         marks_h = (1, 10, 100, 500, 1000, 2500, 5000, 10000)
-        for person in people:
-            pid, n, total, ms_list, hi_i, todo_h = person["pid"], 0, 0, [], 0, list(marks_h)
-            for i, p in enumerate(self.raw):
-                if p[2] != pid or not p[0] or p[4] < minplay_ms:
-                    continue
-                n += 1
-                total += p[4]
-                if hi_i < len(marks_n) and n == marks_n[hi_i]:
-                    ms_list.append({"kind": "play", "n": n, "date": iso_day(p[0]), "song": self._song(p[1])})
-                    hi_i += 1
-                while todo_h and total >= todo_h[0] * 3600000:
-                    ms_list.append({"kind": "hour", "n": todo_h.pop(0), "date": iso_day(p[0]), "song": self._song(p[1])})
-            person["milestones"] = sorted(ms_list, key=lambda m: (m["date"], m["kind"] == "hour"))
-        return {"people": people, "modes": MODES, "devices": DEVICES}
+        hours = ", ".join(f"min(i) FILTER (WHERE cum >= {h * 3600000})" for h in marks_h)
+        for pid in sel:
+            hist = (f"SELECT i, ts, tid, row_number() OVER (ORDER BY i) AS n, "
+                    f"sum(ms) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) AS cum FROM rt.act "
+                    f"WHERE pid = {int(pid)} AND ts <> 0 AND ms >= {int(minplay_ms)}")
+            ms_list = [{"kind": "play", "n": n, "date": iso_day(ts), "song": self._song(tid)}
+                       for n, ts, tid in self.q(f"WITH h AS ({hist}) SELECT n, ts, tid FROM h "
+                                                f"WHERE n IN {self.ids(marks_n)} ORDER BY n")]
+            at = self.q(f"WITH h AS ({hist}) SELECT {hours} FROM h")[0]
+            found = {i: (ts, tid) for i, ts, tid in self.q(f"SELECT i, ts, tid FROM rt.act WHERE i IN "
+                                                          f"{self.ids([x for x in at if x is not None])}")}
+            for h, i in zip(marks_h, at):
+                if i is not None:
+                    ts, tid = found[i]
+                    ms_list.append({"kind": "hour", "n": h, "date": iso_day(ts), "song": self._song(tid)})
+            people[pid]["milestones"] = sorted(ms_list, key=lambda m: (m["date"], m["kind"] == "hour"))
+        return {"people": [people[pid] for pid in sel], "modes": MODES, "devices": DEVICES}
 
     # ----------------------------------------------------- around the clock --
     def _clock(self, lo_ts, hi_ts, sel, minplay_ms):
         """Per person: listening per hour of the day, and for each 3-hour block its share,
         top artist and "signature" songs: ones played unusually often in that block."""
-        lo, hi = self._span(lo_ts, hi_ts)
-        selset = set(sel)
-        artist_of = self.levels["artist"].of_track
+        c = self._counted(lo_ts, hi_ts, sel, minplay_ms)
         hours = {pid: [0] * 24 for pid in sel}
-        blocks = {pid: [0] * 8 for pid in sel}                       # plays per block
-        songs = {pid: defaultdict(lambda: [0] * 9) for pid in sel}   # track -> plays per block + total
-        artists = {pid: [Counter() for _ in range(8)] for pid in sel}
-        for i in range(lo, hi):
-            p = self.raw[i]
-            pid, ms, h = p[2], p[4], self.how[i]
-            if pid not in selset or ms < minplay_ms or h == 255:
-                continue
-            hour = h % 24
-            b = hour // 3
-            hours[pid][hour] += ms
-            blocks[pid][b] += 1
-            rec = songs[pid][p[1]]
-            rec[b] += 1
-            rec[8] += 1
-            artists[pid][b][artist_of[p[1]]] += ms
+        for pid, h, ms in self.q(f"WITH c AS ({c}) SELECT pid, hour, sum(ms) FROM c GROUP BY ALL"):
+            hours[pid][h] = int(ms)
+        blocks = self._buckets(c, "hour // 3", clock=True)
         art = self.levels["artist"]
-
-        def song(tid, **extra):
-            artist, title = self.display[tid]
-            return {"key": self.keys[tid], "title": title, "sub": artist, "album": self.album_name[tid],
-                    "cover_key": self.keys[tid], **extra}
-
         people = []
         for pid in sel:
-            total = sum(blocks[pid]) or 1
+            total = sum(blocks[(pid, b)]["plays"] for b in range(8)) or 1
             parts = []
             for b, (part_id, name, emoji) in enumerate(DAYPARTS):
-                share = blocks[pid][b] / total
-                sig, top = [], []
-                for tid, rec in songs[pid].items():
-                    n_b, n = rec[b], rec[8]
-                    if not n_b:
-                        continue
-                    top.append((n_b, tid))
-                    own = n_b / n                                  # how much of this song's plays are in this block
-                    lift = own / share if share else 0.0
-                    if n_b >= 3 and own >= 0.2 and lift >= 1.5:
-                        sig.append((n_b * min(lift, 6.0), tid, n_b, n, own))
-                sig.sort(reverse=True)
-                top.sort(reverse=True)
-                a = artists[pid][b].most_common(1)
+                x = blocks[(pid, b)]
+                sig, top = self._bucket_songs(x)
                 parts.append({
-                    "id": part_id, "share": share, "plays": blocks[pid][b],
-                    "artist": art.title[a[0][0]] if a else None,
-                    "signature": [song(tid, plays_here=n_b, plays=n, own=round(own, 3)) for _, tid, n_b, n, own in sig[:30]],
-                    "top": [song(tid, plays_here=n_b) for n_b, tid in top[:20]],
+                    "id": part_id, "share": x["plays"] / total, "plays": x["plays"],
+                    "artist": art.title[x["artist"]] if x["artist"] is not None else None,
+                    "signature": sig, "top": top,
                 })
-            people.append({"pid": pid, "hours": hours[pid], "plays": sum(blocks[pid]), "parts": parts})
+            people.append({"pid": pid, "hours": hours[pid], "plays": sum(blocks[(pid, b)]["plays"] for b in range(8)),
+                           "parts": parts})
         return {"people": people, "dayparts": [{"id": i, "name": n, "emoji": e, "from": 3 * k, "to": 3 * k + 3}
                                                for k, (i, n, e) in enumerate(DAYPARTS)]}
 
@@ -1594,112 +1806,99 @@ class Library:
     def _time(self, lo_ts, hi_ts, sel, minplay_ms, today):
         """How songs move through time: comebacks, ever-present songs, flings, slow
         burners, on this day (all history) and, for pairs, who found a song first."""
-        lo, hi = self._span(lo_ts, hi_ts)
-        selset = set(sel)
-        plays = {pid: defaultdict(list) for pid in sel}        # pid -> track -> [raw index], in time order
-        for i in range(lo, hi):
-            t, tid, pid, src, ms = self.raw[i][:5]
-            if pid in selset and t and ms >= minplay_ms:
-                plays[pid][tid].append(i)
-        ts, lday = self.ts, self.lday
-        month_of = {}
-
-        def month(i):                                          # local month index: year * 12 + month - 1
-            d = lday[i]
-            m = month_of.get(d)
-            if m is None:
-                dt = datetime.fromordinal(d) if d else datetime.fromtimestamp(ts[i], timezone.utc)
-                m = month_of[d] = dt.year * 12 + dt.month - 1
-            return m
-
-        def song(tid, **extra):
-            artist, title = self.display[tid]
-            return {"key": self.keys[tid], "title": title, "sub": artist, "album": self.album_name[tid],
-                    "cover_key": self.keys[tid], **extra}
+        c = self._counted(lo_ts, hi_ts, sel, minplay_ms, "pid, tid, i, ts, lym")
+        rows = self.q(f"""WITH c AS ({c}),
+            w AS (SELECT *, (row_number() OVER t - 1) AS k, count(*) OVER (PARTITION BY pid, tid) AS n,
+                         lead(ts) OVER t AS nts FROM c WINDOW t AS (PARTITION BY pid, tid ORDER BY i)),
+            base AS (SELECT pid, tid, count(*) AS n, min(ts) AS first, max(ts) AS last, arg_min(lym, i) AS first_m,
+                            min(i) AS f FROM c GROUP BY ALL),
+            cb AS (SELECT pid, tid, k, ts AS left_ts, nts AS back_ts FROM w WHERE k >= 1 AND k <= n - 3
+                   QUALIFY row_number() OVER (PARTITION BY pid, tid ORDER BY nts - ts DESC, k) = 1),
+            mo AS (SELECT pid, tid, lym, count(*) AS cnt FROM c GROUP BY ALL),
+            ms AS (SELECT pid, tid, count(*) AS months, min(lym) AS m0, max(lym) AS m1 FROM mo GROUP BY ALL),
+            pk AS (SELECT pid, tid, lym AS peak_m, cnt AS peak_n FROM mo
+                   QUALIFY row_number() OVER (PARTITION BY pid, tid ORDER BY cnt DESC, lym) = 1),
+            fw AS (SELECT pid, tid, k, count(*) OVER r AS win, min(ts) OVER r AS wstart FROM w
+                   WINDOW r AS (PARTITION BY pid, tid ORDER BY ts RANGE BETWEEN {30 * DAY} PRECEDING AND CURRENT ROW)),
+            fl AS (SELECT pid, tid, win, wstart FROM fw
+                   QUALIFY row_number() OVER (PARTITION BY pid, tid ORDER BY win DESC, k) = 1)
+            SELECT base.pid, base.tid, base.n, base.first, base.last, base.first_m, ms.months, ms.m0, ms.m1,
+                   pk.peak_m, pk.peak_n, cb.k, cb.left_ts, cb.back_ts, fl.win, fl.wstart
+            FROM base JOIN ms USING (pid, tid) JOIN pk USING (pid, tid) JOIN fl USING (pid, tid)
+            LEFT JOIN cb USING (pid, tid)
+            ORDER BY base.f""")
 
         def mstr(m):
             return f"{m // 12}-{m % 12 + 1:02d}"
 
+        mine = defaultdict(list)
+        for r in rows:
+            mine[r[0]].append(r)
         people = []
         for pid in sel:
-            mine = plays[pid]
-            last_any = max((ts[idx[-1]] for idx in mine.values()), default=0.0)
+            last_any = max((r[4] for r in mine[pid]), default=0.0)
             comebacks, steady, flings, slow = [], [], [], []
-            for tid, idx in mine.items():
-                n = len(idx)
+            for _, tid, n, first, last, first_m, months, m0, m1, peak_m, peak_n, k, left, back, win, wstart in mine[pid]:
                 if n < 4:
                     continue
-                t = [ts[i] for i in idx]
                 # comeback: the longest silence with at least 2 plays on each side
-                if n >= 4:
-                    k = max(range(1, n - 2), key=lambda j: t[j + 1] - t[j], default=None)
-                    if k is not None:
-                        gap = (t[k + 1] - t[k]) / DAY
-                        if gap >= 60:
-                            comebacks.append((gap, song(tid, gap_days=round(gap), left=iso_day(t[k]),
-                                                        back=iso_day(t[k + 1]), before=k + 1, after=n - k - 1)))
-                months = Counter(month(i) for i in idx)
+                if k is not None:
+                    gap = (back - left) / DAY
+                    if gap >= 60:
+                        comebacks.append((gap, self._song(tid, gap_days=round(gap), left=iso_day(left),
+                                                          back=iso_day(back), before=k + 1, after=n - k - 1)))
                 if n >= 5:
-                    first_m, last_m = min(months), max(months)
-                    steady.append(((len(months), n), song(tid, months=len(months), span=last_m - first_m + 1,
-                                                          first=iso_day(t[0]), last=iso_day(t[-1]), plays=n)))
+                    steady.append(((months, n), self._song(tid, months=months, span=m1 - m0 + 1,
+                                                           first=iso_day(first), last=iso_day(last), plays=n)))
                 # fling: at least 10 plays, 80%+ of them within 30 days, then silent for 6+ months
-                if n >= 10 and last_any - t[-1] >= 180 * DAY:
-                    best, start, j = 0, 0, 0
-                    for a in range(n):
-                        while t[a] - t[j] > 30 * DAY:
-                            j += 1
-                        if a - j + 1 > best:
-                            best, start = a - j + 1, j
-                    if best >= 0.8 * n:
-                        flings.append((best, song(tid, window=best, plays=n, start=iso_day(t[start]),
-                                                  last=iso_day(t[-1]))))
+                if n >= 10 and last_any - last >= 180 * DAY and win >= 0.8 * n:
+                    flings.append((win, self._song(tid, window=win, plays=n, start=iso_day(wstart), last=iso_day(last))))
                 # slow burner: the busiest month came 6+ months after the first play, and
                 # stands out (3x the song's average month), so steady favorites don't count
-                peak_m, peak_n = max(months.items(), key=lambda kv: (kv[1], -kv[0]))
-                delay = peak_m - month(idx[0])
-                life = max(months) - min(months) + 1
+                delay = peak_m - first_m
+                life = m1 - m0 + 1
                 if peak_n >= 8 and delay >= 6 and peak_n >= 3 * n / life:
-                    slow.append((delay, song(tid, delay_months=delay, first=iso_day(t[0]), peak=mstr(peak_m),
-                                             peak_plays=peak_n, plays=n)))
+                    slow.append((delay, self._song(tid, delay_months=delay, first=iso_day(first), peak=mstr(peak_m),
+                                                   peak_plays=peak_n, plays=n)))
             top = lambda xs: [x for _, x in sorted(xs, key=lambda kv: kv[0], reverse=True)[:40]]
             people.append({"pid": pid, "comebacks": top(comebacks), "steady": top(steady),
                            "flings": top(flings), "slow": top(slow), "on_this_day": []})
 
         # on this day: today's date in earlier years, over the whole history
         td = datetime.fromordinal(today)
-        days = set()
-        first_year = datetime.fromtimestamp(self.ts[bisect.bisect_right(self.ts, 0.0)], timezone.utc).year \
-            if self.ts and self.ts[-1] else td.year
+        days = []
+        first_ts = self.q("SELECT min(ts) FILTER (WHERE ts <> 0) FROM rt.act")[0][0]
+        first_year = datetime.fromtimestamp(first_ts, timezone.utc).year if first_ts else td.year
         for y in range(first_year, td.year):
             try:
-                days.add(td.replace(year=y).toordinal())
+                days.append(td.replace(year=y).toordinal())
             except ValueError:                             # 29 Feb in a non-leap year
                 pass
-        otd = {pid: defaultdict(lambda: [0, 0, Counter()]) for pid in sel}
+        otd = defaultdict(list)
         if days:
-            for i, p in enumerate(self.raw):
-                if p[2] in selset and lday[i] in days and p[4] >= minplay_ms:
-                    rec = otd[p[2]][lday[i]]
-                    rec[0] += p[4]
-                    rec[1] += 1
-                    rec[2][p[1]] += p[4]
+            for pid, d, ms, n, songs, tid in self.q(f"""
+                    WITH c AS (SELECT * FROM rt.act WHERE pid IN {self.ids(sel)} AND lday IN {self.ids(days)}
+                               AND ms >= {int(minplay_ms)}),
+                    d AS (SELECT pid, lday, sum(ms) AS ms, count(*) AS n, count(DISTINCT tid) AS songs FROM c GROUP BY ALL),
+                    t AS (SELECT pid, lday, tid, sum(ms) AS v, min(i) AS f FROM c GROUP BY ALL)
+                    SELECT d.pid, d.lday, d.ms, d.n, d.songs, t.tid FROM d JOIN t USING (pid, lday)
+                    QUALIFY row_number() OVER (PARTITION BY d.pid, d.lday ORDER BY t.v DESC, t.f) = 1
+                    ORDER BY d.pid, d.lday DESC"""):
+                otd[pid].append({"date": datetime.fromordinal(d).strftime("%Y-%m-%d"), "ms": int(ms), "plays": n,
+                                 "songs": songs, "top": self._song(tid)})
         for person in people:
-            person["on_this_day"] = [
-                {"date": datetime.fromordinal(d).strftime("%Y-%m-%d"), "ms": ms, "plays": n, "songs": len(c),
-                 "top": song(c.most_common(1)[0][0])}
-                for d, (ms, n, c) in sorted(otd[person["pid"]].items(), reverse=True)]
+            person["on_this_day"] = otd[person["pid"]]
 
         # who found it first: shared songs, only when both people's histories had already started
         found = []
         for a_i, a in enumerate(sel):
             for b in sel[a_i + 1:]:
-                pa, pb = plays[a], plays[b]
-                start = max(ts[min(idx[0] for idx in pa.values())] if pa else 0,
-                            ts[min(idx[0] for idx in pb.values())] if pb else 0)
-                wins, rows = Counter(), []
+                pa = {r[1]: r for r in mine[a]}
+                pb = {r[1]: r for r in mine[b]}
+                start = max(min((r[3] for r in mine[a]), default=0), min((r[3] for r in mine[b]), default=0))
+                wins, rows_ = Counter(), []
                 for tid in pa.keys() & pb.keys():
-                    fa, fb = ts[pa[tid][0]], ts[pb[tid][0]]
+                    fa, fb = pa[tid][3], pb[tid][3]
                     if min(fa, fb) < start + 30 * DAY:             # one of you may have known it before your data starts
                         continue
                     lead = abs(fa - fb) / DAY
@@ -1708,91 +1907,61 @@ class Library:
                         continue
                     first, second = (a, b) if fa < fb else (b, a)
                     wins[first] += 1
-                    both = min(len(pa[tid]), len(pb[tid]))
+                    both = min(pa[tid][2], pb[tid][2])
                     if both >= 3:
-                        rows.append((both, song(tid, first=first, second=second, lead_days=round(lead),
-                                                found=iso_day(min(fa, fb)), followed=iso_day(max(fa, fb)),
-                                                plays=[len(pa[tid]), len(pb[tid])])))
-                rows.sort(key=lambda kv: kv[0], reverse=True)
+                        rows_.append((both, self._song(tid, first=first, second=second, lead_days=round(lead),
+                                                       found=iso_day(min(fa, fb)), followed=iso_day(max(fa, fb)),
+                                                       plays=[pa[tid][2], pb[tid][2]])))
+                rows_.sort(key=lambda kv: kv[0], reverse=True)
                 found.append({"a": a, "b": b, "wins": {str(k): v for k, v in wins.items()},
-                              "since": iso_day(start + 30 * DAY), "songs": [x for _, x in rows[:40]]})
+                              "since": iso_day(start + 30 * DAY), "songs": [x for _, x in rows_[:40]]})
         return {"people": people, "found": found, "today": td.strftime("%Y-%m-%d")}
 
     # ----------------------------------------------------------- insights --
     def _insights(self, lo_ts, hi_ts, sel, by, half_s, ref, minplay_ms):
-        lo, hi = self._span(lo_ts, hi_ts)
-        selset = set(sel)
+        frame, pids = self.frame(lo_ts, hi_ts), self.ids(sel)
         clock = {pid: [0] * 168 for pid in sel}
-        places = defaultdict(lambda: [0, 0, Counter()])
-        levels = {"songs": self.levels["track"], "artists": self.levels["artist"],
-                  "albums": self.levels["album"]}
+        for pid, how, ms in self.q(f"SELECT pid, wd * 24 + hour, sum(ms) FROM rt.act WHERE pid IN {pids} AND {frame} "
+                                   f"AND ms >= {int(minplay_ms)} AND ts <> 0 GROUP BY ALL"):
+            clock[pid][how] = int(ms)
+        places = self.q(f"""WITH c AS (SELECT * FROM rt.act WHERE pid IN {pids} AND {frame} AND ms >= {int(minplay_ms)}
+                                       AND place <> ''),
+                p AS (SELECT place, sum(ms) AS ms, count(*) AS n, min(i) AS f FROM c GROUP BY place),
+                t AS (SELECT place, tid, sum(ms) AS v, min(i) AS f FROM c GROUP BY place, tid
+                      QUALIFY row_number() OVER (PARTITION BY place ORDER BY v DESC, f) = 1)
+                SELECT p.place, p.ms, p.n, t.tid FROM p JOIN t USING (place) ORDER BY p.ms DESC, p.f LIMIT 12""")
+
+        levels = {"songs": (self.levels["track"], "tid"), "artists": (self.levels["artist"], "art"),
+                  "albums": (self.levels["album"], "alb")}
         streak_modes = ("runs", "days", "weeks", "months")
-        current = {pid: {name: None for name in levels} for pid in sel}
-        daily = {pid: {name: defaultdict(lambda: [0, 0]) for name in levels} for pid in sel}
         records = {pid: {mode: {name: None for name in levels} for mode in streak_modes} for pid in sel}
-
-        def consider(pid, mode, name, rec):
-            """Keep the longest listening-time record, using play count to break ties."""
-            old = records[pid][mode][name]
-            if old is None or (rec["ms"], rec["plays"]) > (old["ms"], old["plays"]):
-                records[pid][mode][name] = rec.copy()
-
-        def close_run(pid, name):
-            run = current[pid][name]
-            if run and run["plays"] >= 2:
-                consider(pid, "runs", name, run)
-
-        for i in range(lo, hi):
-            t, tid, pid, src, ms, _, place, _ = self.raw[i]
-            if pid not in selset or ms < minplay_ms:
-                continue
-            h = self.how[i]
-            if h != 255:
-                clock[pid][h] += ms
-            if place:
-                pl = places[place]
-                pl[0] += ms
-                pl[1] += 1
-                pl[2][tid] += ms
-            if not t:
-                continue
-            day = self.lday[i]
-            for name, lvl in levels.items():
-                gid = lvl.of_track[tid]
-                run = current[pid][name]
-                if gid >= 0 and run and run["gid"] == gid:
-                    run["plays"] += 1
-                    run["end"] = t
-                    run["ms"] += ms
-                else:
-                    close_run(pid, name)
-                    current[pid][name] = ({"gid": gid, "plays": 1, "start": t, "end": t, "ms": ms,
-                                           "day": day} if gid >= 0 else None)
-                if day and gid >= 0:
-                    total = daily[pid][name][(day, gid)]
-                    total[0] += 1
-                    total[1] += ms
-        for pid in sel:
-            for name in levels:
-                close_run(pid, name)
-                grouped = {"weeks": defaultdict(lambda: [0, 0]),
-                           "months": defaultdict(lambda: [0, 0])}
-                for (day, gid), (plays, ms) in daily[pid][name].items():
-                    consider(pid, "days", name, {"gid": gid, "plays": plays, "ms": ms, "day": day})
-                    date = datetime.fromordinal(day)
-                    buckets = {"weeks": day - date.weekday(), "months": date.replace(day=1).toordinal()}
-                    for mode, bucket in buckets.items():
-                        total = grouped[mode][(bucket, gid)]
-                        total[0] += plays
-                        total[1] += ms
-                for mode, totals in grouped.items():
-                    for (day, gid), (plays, ms) in totals.items():
-                        consider(pid, mode, name, {"gid": gid, "plays": plays, "ms": ms, "day": day})
+        for name, (lvl, col) in levels.items():
+            c = self._seq(self._counted(lo_ts, hi_ts, sel, minplay_ms), minplay_ms)
+            # runs: plays in a row; days, weeks (from Monday) and months: totals per period. Weeks and months
+            # are summed from the days. The record is the most listening time, then plays, then the earliest.
+            best = "QUALIFY row_number() OVER (PARTITION BY pid ORDER BY ms DESC, plays DESC, f) = 1"
+            sql = f"""WITH c AS (SELECT i, ts, pid, ms, lday, ldate, {col} AS g, run_{col} AS run FROM ({c})
+                             WHERE {col} IS NOT NULL),
+                runs AS (SELECT pid, g, count(*) AS plays, sum(ms) AS ms, min(ts) AS start, max(ts) AS stop,
+                                arg_min(lday, i) AS day, min(i) AS f
+                         FROM c GROUP BY pid, run, g HAVING count(*) >= 2),
+                d AS MATERIALIZED (SELECT pid, g, lday AS day, day(any_value(ldate)) AS mday, count(*) AS plays,
+                                          sum(ms) AS ms, min(i) AS f FROM c GROUP BY pid, g, lday),
+                w AS (SELECT pid, g, day - (day - 1) % 7 AS day, sum(plays) AS plays, sum(ms) AS ms, min(f) AS f
+                      FROM d GROUP BY pid, g, day - (day - 1) % 7),
+                m AS (SELECT pid, g, day - mday + 1 AS day, sum(plays) AS plays, sum(ms) AS ms, min(f) AS f
+                      FROM d GROUP BY pid, g, day - mday + 1)
+                SELECT 'runs', pid, g, plays, ms, start, stop, day FROM runs {best}
+                UNION ALL SELECT 'days', pid, g, plays, ms, NULL, NULL, day FROM d {best}
+                UNION ALL SELECT 'weeks', pid, g, plays, ms, NULL, NULL, day FROM w {best}
+                UNION ALL SELECT 'months', pid, g, plays, ms, NULL, NULL, day FROM m {best}"""
+            for mode, pid, g, plays, ms, start, stop, day in self.q(sql):
+                records[pid][mode][name] = {"gid": g, "plays": plays, "ms": int(ms), "start": start, "end": stop, "day": day}
 
         def record_item(name, rec, run):
             if rec is None:
                 return None
-            lvl, gid = levels[name], rec["gid"]
+            lvl, gid = levels[name][0], rec["gid"]
             tid = gid if name == "songs" else lvl.members[gid][0]
             out = {"key": lvl.keys[gid], "title": lvl.title[gid], "sub": lvl.sub[gid],
                    "cover_key": self.keys[tid], "plays": rec["plays"], "ms": rec["ms"],
@@ -1805,35 +1974,29 @@ class Library:
             return {mode: {name: record_item(name, records[pid][mode][name], mode == "runs")
                            for name in levels} for mode in streak_modes}
 
-        top_places = sorted(places.items(), key=lambda kv: -kv[1][0])[:12]
         return {
             "match": self.match(lo_ts, hi_ts, sel, by, half_s, ref, minplay_ms) if len(sel) > 1 else [],
             "compat": self._compat(lo_ts, hi_ts, sel, by, half_s, ref, minplay_ms, clock) if len(sel) > 1 else [],
             "compat_weights": self.COMPAT_WEIGHTS,
             "clock": [{"pid": pid, "ms": clock[pid]} for pid in sel],
-            "places": [{"place": pl, "ms": v[0], "plays": v[1],
-                        "top": {"title": self.display[v[2].most_common(1)[0][0]][1],
-                                "sub": self.display[v[2].most_common(1)[0][0]][0]}}
-                       for pl, v in top_places],
+            "places": [{"place": pl, "ms": int(ms), "plays": n,
+                        "top": {"title": self.display[tid][1], "sub": self.display[tid][0]}}
+                       for pl, ms, n, tid in places],
             "streaks": [{"pid": pid, **formatted_records(pid)} for pid in sel],
         }
 
     def meta(self):
-        dated = self.ts[bisect.bisect_right(self.ts, 0.0):]
-        years = []
-        if dated:
-            y0 = datetime.fromtimestamp(dated[0], timezone.utc).year
-            y1 = datetime.fromtimestamp(dated[-1], timezone.utc).year
-            for y in range(y0, y1 + 1):
-                a = datetime(y, 1, 1, tzinfo=timezone.utc).timestamp()
-                b = datetime(y + 1, 1, 1, tzinfo=timezone.utc).timestamp()
-                if bisect.bisect_left(dated, b) > bisect.bisect_left(dated, a):
-                    years.append(y)
+        return dict(self._meta)
+
+    def _make_meta(self):
+        first, last, years, plays = self.q("SELECT min(ts) FILTER (WHERE ts <> 0), max(ts) FILTER (WHERE ts <> 0), "
+                                           "list_sort(list(DISTINCT uyear) FILTER (WHERE ts <> 0)), count(*) "
+                                           "FROM rt.act")[0]
         return {
-            "first": iso_day(dated[0]) if dated else None,
-            "last": iso_day(dated[-1]) if dated else None,
-            "years": years,
-            "sources": [SOURCES[i] for i in sorted({p[3] for p in self.all_raw})],
+            "first": iso_day(first) if first else None,
+            "last": iso_day(last) if last else None,
+            "years": years or [],
+            "sources": [SOURCES[s] for s, in self.q("SELECT DISTINCT src FROM rt.allp ORDER BY src")],
             "hidden": [{"key": k, "title": self.credit_title[k[2:]]} for k in self.hidden],
             "only": [{"key": k, "title": self.credit_title[k[2:]]} for k in self.only],
             "hidden_tracks": self.hidden_tracks,
@@ -1841,10 +2004,9 @@ class Library:
             "tracks": len(self.keys),
             "artists": len(self.levels["artist"].keys),
             "albums": len(self.levels["album"].keys),
-            "plays": len(self.raw),
+            "plays": plays,
             "undated_plays": self.undated,
         }
-
 
 # How a play started: picked (you chose it), flow (next on the album/playlist/queue),
 # shuffle, or autoplay (radio, autoplay after the queue ran out)
@@ -1933,26 +2095,60 @@ def classify(entries):
     return found
 
 
-def load_person(paths, lib, pid):
-    found = classify(iter_entries(paths))
+class Dataset:
+    """One person's exports as read from the files: a row per play, for the store's raw_plays table."""
+    COLS = ("ts", "artist", "title", "album", "uri", "apple_id", "ms", "source", "skipped", "place", "tzname",
+            "mode", "device")
+
+    def __init__(self, name):
+        self.name = name
+        self.rows = []
+        self.info = {}                                 # (artist, title) -> genre/year/length from an Apple library
+        self.notes = []                                # what reading the files printed, shown again on reuse
+        self.missing = []                              # Apple plays without an artist: [song, album, plays]
+
+    def say(self, msg, err=False):
+        print(msg, file=sys.stderr if err else sys.stdout)
+        self.notes.append([msg, err])
+
+    def add(self, ts, artist, title, ms, source, uri=None, album=None, skipped=None, place=None,
+            tzname=None, apple_id=None, mode=None, device=None):
+        t = parse_ts(ts)
+        self.rows.append((t if t is not None else 0.0,          # 0 = no readable date: only in "all time"
+                          artist, title, album or None, uri or None, apple_id or None, int(ms or 0), source,
+                          skipped, place, tzname, mode, device))
+
+
+def read_person(found, ds):
     if found["spotify"]:
-        load_spotify(found["spotify"], lib, pid)
+        load_spotify(found["spotify"], ds)
     if found["tidal"]:
-        load_tidal(found["tidal"], lib, pid)
+        load_tidal(found["tidal"], ds)
     if found["apple"]:
-        load_apple(found["apple"], found["apple_library"], found["apple_daily"], lib, pid)
+        load_apple(found["apple"], found["apple_library"], found["apple_daily"], ds)
     if not (found["spotify"] or found["tidal"] or found["apple"]):
-        print("  ! no Spotify, Tidal or Apple Music history found in these paths", file=sys.stderr)
+        ds.say("  ! no Spotify, Tidal or Apple Music history found in these paths", err=True)
 
 
-def load_spotify(entries, lib, pid):
+def write_missing(name, missing):
+    """apple_missing_artists_<name>.csv: Apple plays whose artist couldn't be found, to fill in by hand."""
+    out = APPLE_MISSING.format(re.sub(r"[^\w-]+", "_", name))
+    with open(out, "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["song", "album", "artist", "plays"])
+        for song, album, c in missing:
+            w.writerow([song, album, "", c])
+    return out
+
+
+def load_spotify(entries, ds):
     n, used = 0, 0
     for f in entries:
         try:
             with f.open() as fh:
                 data = json.loads(fh.read().decode("utf-8-sig"))
         except (OSError, ValueError) as e:
-            print(f"  ! skipping {f.label}: {e}", file=sys.stderr)
+            ds.say(f"  ! skipping {f.label}: {e}", err=True)
             continue
         if not isinstance(data, list):
             continue
@@ -1976,17 +2172,17 @@ def load_spotify(entries, lib, pid):
             mode = ("picked" if start in ("clickrow", "playbtn", "backbtn") else
                     "shuffle" if e.get("shuffle") else
                     "flow" if start in ("trackdone", "fwdbtn", "appload", "remote", "trackerror") else None)
-            lib.add(pid, ts, artist, title, int(ms or 0), SPOTIFY,
+            ds.add(ts, artist, title, int(ms or 0), SPOTIFY,
                     e.get("spotify_track_uri"), e.get("master_metadata_album_album_name"),
                     skipped, f"c:{country}" if country and country != "ZZ" else None,
                     mode=mode, device=device_kind(e.get("platform")))
             n += 1
         used += n > before
     if n:                                              # other exports (e.g. Apple's library) are .json too
-        print(f"  Spotify: {n:,} plays from {used} file(s)")
+        ds.say(f"  Spotify: {n:,} plays from {used} file(s)")
 
 
-def load_tidal(entries, lib, pid):
+def load_tidal(entries, ds):
     n = 0
     for f in entries:
         with f.text() as fh:
@@ -1999,12 +2195,12 @@ def load_tidal(entries, lib, pid):
                 except ValueError:
                     ms = 0
                 country = (row.get("country_name") or "").strip()
-                lib.add(pid, row.get("entry_date"), artist, title, ms, TIDAL,
+                ds.add(row.get("entry_date"), artist, title, ms, TIDAL,
                         place=f"n:{country}" if country else None,
                         tzname=(row.get("time_zone") or "").strip() or None,
                         device=device_kind(row.get("client_name_from_session") or row.get("product_type")))
                 n += 1
-    print(f"  Tidal:   {n:,} plays from {len(entries)} file(s)")
+    ds.say(f"  Tidal:   {n:,} plays from {len(entries)} file(s)")
 
 
 # -- Apple Music
@@ -2117,7 +2313,7 @@ class AppleArtists:
         return self.ids.get((_k(song), _k(album))) or self.ids.get(_k(song))
 
 
-def load_apple(entries, library, daily, lib, pid):
+def load_apple(entries, library, daily, ds):
     events = []
     for f in entries:
         with f.text() as fh:
@@ -2167,70 +2363,365 @@ def load_apple(entries, library, daily, lib, pid):
             missing[(p["song"], p["album"])] += 1
             continue
         country = p["country"].strip()
-        tid = lib.add(pid, p["start"] or None, artist, p["song"], p["ms"], APPLE,
-                      album=p["album"] or None, skipped=1 if p["reason"] in APPLE_SKIPS else 0,
-                      place=f"c:{country}" if country else None,
-                      tzname=f"offset:{p['offset']}" if p["offset"].lstrip("-").isdigit() else None,
-                      apple_id=artists.track_id(p["song"], p["album"]), mode=p["mode"], device=p["device"])
+        ds.add(p["start"] or None, artist, p["song"], p["ms"], APPLE,
+               album=p["album"] or None, skipped=1 if p["reason"] in APPLE_SKIPS else 0,
+               place=f"c:{country}" if country else None,
+               tzname=f"offset:{p['offset']}" if p["offset"].lstrip("-").isdigit() else None,
+               apple_id=artists.track_id(p["song"], p["album"]), mode=p["mode"], device=p["device"])
         m = artists.meta.get((_k(p["song"]), _k(p["album"])))
-        if m and lib.keys[tid] not in lib.meta_seed:
-            lib.meta_seed[lib.keys[tid]] = m
+        if m and (artist, p["song"]) not in ds.info:
+            ds.info[(artist, p["song"])] = m
         n += 1
-    print(f"  Apple:   {n:,} plays from {len(entries)} file(s) "
-          f"({stitched:,} paused or seeked fragments joined into their plays)")
+    ds.say(f"  Apple:   {n:,} plays from {len(entries)} file(s) "
+           f"({stitched:,} paused or seeked fragments joined into their plays)")
     if not library:
-        print(f"  ! Apple Music Library Tracks.json not found next to the play activity: "
-              f"artists can only come from the daily tracks file", file=sys.stderr)
+        ds.say(f"  ! Apple Music Library Tracks.json not found next to the play activity: "
+               f"artists can only come from the daily tracks file", err=True)
     if missing:
         total = sum(missing.values())
-        out = APPLE_MISSING.format(re.sub(r"[^\w-]+", "_", lib.people[pid]))
-        with open(out, "w", encoding="utf-8", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow(["song", "album", "artist", "plays"])
-            for (song, album), c in missing.most_common():
-                w.writerow([song, album, "", c])
-        print(f"  ! {total:,} Apple plays ({len(missing):,} songs) skipped: artist unknown. They're listed in "
-              f"{out}; fill in the artist column, save it as {APPLE_OVERRIDES} and restart.",
-              file=sys.stderr)
+        ds.missing = [[song, album, c] for (song, album), c in missing.most_common()]
+        out = write_missing(ds.name, ds.missing)
+        ds.say(f"  ! {total:,} Apple plays ({len(missing):,} songs) skipped: artist unknown. They're listed in "
+               f"{out}; fill in the artist column, save it as {APPLE_OVERRIDES} and restart.", err=True)
+
+
+# ------------------------------------------------------------------- store --
+#
+# music.duckdb keeps two things between runs:
+#
+#   1. The listening histories as read from the exports, one "dataset" per --person's set of export
+#      files. A dataset's id is a SHA-256 of the files' contents (plus the reader's version and, for
+#      Apple Music, apple_artists.csv), so the plays are only reused when the files are byte for byte
+#      the same. A name proves nothing: two different "Dominik" exports are two datasets, and the same
+#      files under two names are one. Reading a 500,000-play history takes a while; reusing it doesn't.
+#   2. Everything looked up per song (lyrics, music info, cover URLs), keyed by the artist and the full
+#      song title exactly as the history writes them, never by a shortened or merged form.
+
+LOADER_VERSION = 1                                     # bump when the export readers change: exports are read again
+DATASET_KEEP_DAYS = 120                                # datasets nobody used for this long are deleted
+
+SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS datasets (
+        id VARCHAR PRIMARY KEY, label VARCHAR, files INTEGER, plays INTEGER, loader INTEGER,
+        notes VARCHAR, created TIMESTAMP DEFAULT current_timestamp, used TIMESTAMP DEFAULT current_timestamp)""",
+    """CREATE TABLE IF NOT EXISTS raw_plays (
+        dataset VARCHAR, seq INTEGER, ts DOUBLE, artist VARCHAR, title VARCHAR, album VARCHAR, uri VARCHAR,
+        apple_id VARCHAR, ms BIGINT, source TINYINT, skipped TINYINT, place VARCHAR, tzname VARCHAR,
+        mode VARCHAR, device VARCHAR)""",
+    # (no index on raw_plays: rows are stored dataset by dataset, so DuckDB's per-block min/max already
+    # skips the others, and an ART index there was seen to go stale after an unclean stop)
+    "DROP INDEX IF EXISTS raw_plays_dataset",
+    """CREATE TABLE IF NOT EXISTS library_info (
+        dataset VARCHAR, seq INTEGER, artist VARCHAR, title VARCHAR, genre VARCHAR, year INTEGER,
+        duration_ms BIGINT, track_count INTEGER, track_no INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS song_lyrics (
+        artist VARCHAR, title VARCHAR, lyrics VARCHAR, updated TIMESTAMP, PRIMARY KEY (artist, title))""",
+    """CREATE TABLE IF NOT EXISTS song_info (
+        artist VARCHAR, title VARCHAR, found BOOLEAN, genre VARCHAR, year INTEGER, duration_ms BIGINT,
+        preview VARCHAR, apple_id VARCHAR, track_count INTEGER, track_no INTEGER, source VARCHAR, tried BOOLEAN,
+        updated TIMESTAMP, PRIMARY KEY (artist, title))""",
+    """CREATE TABLE IF NOT EXISTS lyrics_analysis (
+        artist VARCHAR, title VARCHAR, version INTEGER, analysis VARCHAR, PRIMARY KEY (artist, title))""",
+    """CREATE TABLE IF NOT EXISTS song_covers (
+        artist VARCHAR, title VARCHAR, url VARCHAR, updated TIMESTAMP, PRIMARY KEY (artist, title))""",
+    """CREATE TABLE IF NOT EXISTS lookups (key VARCHAR PRIMARY KEY, value VARCHAR, fetched DOUBLE)""",
+    """CREATE TABLE IF NOT EXISTS imports (file VARCHAR PRIMARY KEY, size BIGINT, mtime DOUBLE, rows INTEGER,
+        datasets VARCHAR, imported TIMESTAMP DEFAULT current_timestamp)""",
+)
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        try:
+            self.con = duckdb.connect(path)
+        except duckdb.IOException as e:
+            sys.exit(f"Can't open {path}: {e}\nIs the server already running? Stop it first, or use --db for "
+                     f"another file.")
+        self.con.execute("ATTACH ':memory:' AS rt")      # this run's plays: rebuilt at every start (Library)
+        self.local = threading.local()
+        self.cursors, self.cursors_lock = [], threading.Lock()   # every thread's connection, closed on exit
+        self.lock = threading.Lock()                     # one writer at a time
+        for sql in SCHEMA:
+            self.con.execute(sql)
+
+    def cursor(self):
+        """This thread's connection (DuckDB connections aren't shared between threads)."""
+        c = getattr(self.local, "cur", None)
+        if c is None:
+            c = self.local.cur = self.con.cursor()
+            with self.cursors_lock:
+                self.cursors = [x for x in self.cursors if x[0].is_alive()] + [(threading.current_thread(), c)]
+        return c
+
+    def q(self, sql, params=None):
+        cur = self.cursor()
+        return (cur.execute(sql, params) if params else cur.execute(sql)).fetchall()
+
+    def write(self, sql, params=None):
+        with self.lock:
+            cur = self.cursor()
+            cur.execute(sql, params) if params else cur.execute(sql)
+
+    def close(self):
+        """Write everything into the file (no write-ahead log left behind) and let go of it."""
+        try:
+            self.con.execute("CHECKPOINT")
+        except Exception:
+            pass
+        for _, c in self.cursors:
+            try:
+                c.close()
+            except Exception:
+                pass
+        self.cursors, self.local = [], threading.local()
+        try:
+            self.con.close()
+        except Exception:
+            pass
+        self.con = None
+
+    # -- datasets
+    def dataset(self, did):
+        """(notes, plays) of a stored dataset, or None. Only trusted when every play is still there."""
+        rows = self.q("SELECT notes, plays FROM datasets WHERE id = ?", [did])
+        if not rows:
+            return None
+        have = self.q("SELECT count(*) FILTER (WHERE dataset = $d) FROM raw_plays", {"d": did})[0][0]
+        if have != rows[0][1]:
+            print(f"  ! {self.path} holds {have:,} of this history's {rows[0][1]:,} plays: reading the files again",
+                  file=sys.stderr)
+            return None
+        self.write("UPDATE datasets SET used = current_timestamp WHERE id = ?", [did])
+        return json.loads(rows[0][0] or "{}"), rows[0][1]
+
+    def add_dataset(self, did, ds, files):
+        cols = list(zip(*ds.rows)) if ds.rows else [[] for _ in Dataset.COLS]
+        params = {"id": did, "seq": list(range(len(ds.rows)))}
+        params.update({c: list(v) for c, v in zip(Dataset.COLS, cols)})
+        info = list(ds.info.items())
+        with self.lock:
+            cur = self.cursor()
+            cur.execute("BEGIN")
+            try:
+                cur.execute("DELETE FROM raw_plays WHERE dataset = ?", [did])
+                cur.execute("DELETE FROM library_info WHERE dataset = ?", [did])
+                cur.execute("DELETE FROM datasets WHERE id = ?", [did])
+                if ds.rows:
+                    cur.execute("""INSERT INTO raw_plays SELECT $id, unnest($seq), unnest($ts::DOUBLE[]),
+                                   unnest($artist::VARCHAR[]), unnest($title::VARCHAR[]), unnest($album::VARCHAR[]),
+                                   unnest($uri::VARCHAR[]), unnest($apple_id::VARCHAR[]), unnest($ms::BIGINT[]),
+                                   unnest($source::TINYINT[]), unnest($skipped::TINYINT[]), unnest($place::VARCHAR[]),
+                                   unnest($tzname::VARCHAR[]), unnest($mode::VARCHAR[]), unnest($device::VARCHAR[])""",
+                                params)
+                if info:
+                    m = [x[1] for x in info]
+                    cur.execute("""INSERT INTO library_info SELECT $id, unnest($seq), unnest($a::VARCHAR[]),
+                                   unnest($t::VARCHAR[]), unnest($g::VARCHAR[]), unnest($y::INTEGER[]),
+                                   unnest($d::BIGINT[]), unnest($tc::INTEGER[]), unnest($tn::INTEGER[])""",
+                                {"id": did, "seq": list(range(len(info))), "a": [x[0][0] for x in info],
+                                 "t": [x[0][1] for x in info], "g": [x.get("genre") for x in m],
+                                 "y": [x.get("year") for x in m], "d": [x.get("duration_ms") for x in m],
+                                 "tc": [x.get("track_count") for x in m], "tn": [x.get("track_no") for x in m]})
+                cur.execute("INSERT INTO datasets (id, label, files, plays, loader, notes) VALUES (?, ?, ?, ?, ?, ?)",
+                            [did, ds.name, files, len(ds.rows), LOADER_VERSION,
+                             json.dumps({"notes": ds.notes, "missing": ds.missing,
+                                         "missing_file": APPLE_MISSING.format(re.sub(r"[^\w-]+", "_", ds.name))},
+                                        ensure_ascii=False)])
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+
+    def prune(self, keep):
+        """Delete datasets nobody has used for DATASET_KEEP_DAYS days (newer exports replaced them)."""
+        old = [r[0] for r in self.q(f"SELECT id FROM datasets WHERE used < current_timestamp - INTERVAL "
+                                    f"{DATASET_KEEP_DAYS} DAY")
+               if r[0] not in keep]
+        if old:
+            with self.lock:
+                cur = self.cursor()
+                for did in old:
+                    cur.execute("DELETE FROM raw_plays WHERE dataset = ?", [did])
+                    cur.execute("DELETE FROM library_info WHERE dataset = ?", [did])
+                    cur.execute("DELETE FROM datasets WHERE id = ?", [did])
+            print(f"  Removed {len(old)} listening histories nobody used for {DATASET_KEEP_DAYS} days from {self.path}")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fingerprint(found):
+    """The dataset id of a person's exports: what's in the files (in the order they're read), never their
+    names or where they are."""
+    h = hashlib.sha256(f"music-stats exports, reader v{LOADER_VERSION}\n".encode())
+    n = 0
+    for kind in ("spotify", "tidal", "apple", "apple_library", "apple_daily"):
+        for e in found[kind]:
+            h.update(f"{kind} {file_sha256(e.label)}\n".encode())
+            n += 1
+    if found["apple"] and os.path.exists(APPLE_OVERRIDES):     # filled-in artists change what's read
+        h.update(f"overrides {file_sha256(APPLE_OVERRIDES)}\n".encode())
+    return h.hexdigest(), n
+
+
+class SongCache:
+    """One kind of per-song lookup (lyrics, music info, cover URLs) in a table of the store, keyed by
+    (artist, full title) exactly as the history writes them: "Simon & Garfunkel" stays "Simon &
+    Garfunkel" and "Song - 2011 Remaster" stays the full title. A song the history spells several
+    ways is found under any of those exact spellings and saved under its usual one. A row with no
+    value means "looked it up, nothing there"."""
+
+    def __init__(self, store, table, cols, encode, decode):
+        self.store, self.table, self.cols, self.encode = store, table, cols, encode
+        self.lock = threading.Lock()
+        self.data = {}
+        self.pending = {}
+        for row in store.q(f"SELECT artist, title, {', '.join(cols)} FROM {table}"):
+            self.data[(row[0], row[1])] = decode(row[2:])
+
+    def __len__(self):
+        return len(self.data)
+
+    def get(self, pair):
+        with self.lock:
+            return pair in self.data, self.data.get(pair)
+
+    def song(self, lib, tid):
+        """(found, value) for a song, under any of its spellings, the usual one first."""
+        pair, value = self.song_pair(lib, tid)
+        return pair is not None, value
+
+    def song_pair(self, lib, tid):
+        """(the spelling it was found under, value), or (None, None)."""
+        with self.lock:
+            for pair in lib.song_names(tid):
+                if pair in self.data:
+                    return pair, self.data[pair]
+        return None, None
+
+    def set(self, pair, value, flush=True):
+        with self.lock:
+            self.data[pair] = value
+            self.pending[pair] = value
+        if flush:
+            self.flush()
+
+    def flush(self):
+        with self.lock:
+            items, self.pending = list(self.pending.items()), {}
+        if not items:
+            return
+        rows = [self.encode(v) for _, v in items]
+        params = {"a": [p[0] for p, _ in items], "t": [p[1] for p, _ in items]}
+        sel = []
+        for j, (col, typ) in enumerate(self.cols.items()):
+            params[f"c{j}"] = [r[j] for r in rows]
+            sel.append(f"unnest($c{j}::{typ}[])")
+        self.store.write(f"INSERT OR REPLACE INTO {self.table} (artist, title, {', '.join(self.cols)}, updated) "
+                         f"SELECT unnest($a::VARCHAR[]), unnest($t::VARCHAR[]), {', '.join(sel)}, current_timestamp",
+                         params)
+
+    def import_json(self, lib, path, datasets):
+        """Import of an old JSON cache (keyed by the shortened "artist<TAB>title" key): each entry goes under
+        the full names of the song it was looked up for, unless that song already has one. Entries can only
+        be matched to songs in the histories loaded, so it runs again when other histories are loaded."""
+        if not path or not os.path.exists(path):
+            return 0
+        st = os.stat(path)
+        full = os.path.abspath(path)
+        done = self.store.q("SELECT size, mtime, datasets FROM imports WHERE file = ?", [full])
+        before = set((done[0][2] or "").split(",")) - {""} if done else set()
+        if done and done[0][0] == st.st_size and abs(done[0][1] - st.st_mtime) < 1e-3 and set(datasets) <= before:
+            return 0
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as e:
+            print(f"  ! couldn't read {path}: {e}", file=sys.stderr)
+            return 0
+        n = 0
+        for key, value in data.items():
+            tid = lib.key_to_id.get(tuple(key.split("\t", 1)))
+            if tid is None or self.song(lib, tid)[0]:
+                continue
+            self.set(lib.display[tid], value, flush=False)
+            n += 1
+        self.flush()
+        if done and (done[0][0] != st.st_size or abs(done[0][1] - st.st_mtime) >= 1e-3):
+            before = set()                             # the file changed: only these histories are covered
+        self.store.write("INSERT OR REPLACE INTO imports (file, size, mtime, rows, datasets) VALUES (?, ?, ?, ?, ?)",
+                         [full, st.st_size, st.st_mtime, n, ",".join(sorted(before | set(datasets)))])
+        return n
+
+
+INFO_COLS = {"genre": "VARCHAR", "year": "INTEGER", "duration_ms": "BIGINT", "preview": "VARCHAR",
+             "apple_id": "VARCHAR", "track_count": "INTEGER", "track_no": "INTEGER", "source": "VARCHAR",
+             "tried": "BOOLEAN"}
+
+
+def _int_or_none(v):
+    try:
+        return int(v) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def info_encode(m):
+    if not m:
+        return [False] + [None] * len(INFO_COLS)
+    return [True] + [_int_or_none(m.get(k)) if t in ("INTEGER", "BIGINT") else
+                     (bool(m.get(k)) if t == "BOOLEAN" else (str(m[k]) if m.get(k) is not None else None))
+                     for k, t in INFO_COLS.items()]
+
+
+def info_decode(row):
+    if not row[0]:
+        return None
+    return {k: v for k, v in zip(INFO_COLS, row[1:]) if v is not None or k == "preview"}
+
+
+def lyrics_cache(store):
+    return SongCache(store, "song_lyrics", {"lyrics": "VARCHAR"}, lambda v: [v], lambda r: r[0])
+
+
+def info_cache(store):
+    return SongCache(store, "song_info", {"found": "BOOLEAN", **INFO_COLS}, info_encode, info_decode)
+
+
+def cover_cache(store):
+    return SongCache(store, "song_covers", {"url": "VARCHAR"}, lambda v: [v], lambda r: r[0])
+
+
+class Lookups:
+    """Other web lookups (an artist's popular songs for the concert page), with the time they were fetched."""
+
+    def __init__(self, store):
+        self.store = store
+
+    def get(self, key):
+        rows = self.store.q("SELECT value, fetched FROM lookups WHERE key = ?", [key])
+        if not rows:
+            return False, None
+        return True, {"t": rows[0][1], "v": json.loads(rows[0][0])}
+
+    def set(self, key, value):
+        self.store.write("INSERT OR REPLACE INTO lookups VALUES (?, ?, ?)",
+                         [key, json.dumps(value["v"], ensure_ascii=False), value["t"]])
+
+    def save(self):
+        pass
+
+    def drop(self, prefix):
+        self.store.write("DELETE FROM lookups WHERE starts_with(key, ?)", [prefix])
 
 
 # ------------------------------------------------------------------ caches --
-
-class JsonCache:
-    def __init__(self, path):
-        self.path, self.lock, self.dirty = path, threading.Lock(), 0
-        self.data = {}
-        if os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    self.data = json.load(fh)
-            except (OSError, json.JSONDecodeError):
-                print(f"  ! couldn't read {path}, starting fresh", file=sys.stderr)
-
-    def get(self, key):
-        with self.lock:
-            return key in self.data, self.data.get(key)
-
-    def set(self, key, value):
-        with self.lock:
-            self.data[key] = value
-            self.dirty += 1
-            if self.dirty >= 10:
-                self._save()
-
-    def save(self):
-        with self.lock:
-            self._save()
-
-    def _save(self):
-        if not self.dirty:
-            return
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.data, fh, ensure_ascii=False)
-        os.replace(tmp, self.path)
-        self.dirty = 0
-
 
 NET = threading.BoundedSemaphore(4)                    # max parallel outgoing requests
 
@@ -2357,41 +2848,45 @@ RELEASE_YEAR_CORRECTIONS = {
 class MetaStore:
     PAUSE = 3.2                                        # seconds between requests, ~19 a minute
 
-    def __init__(self, lib, path):
-        self.lib, self.cache = lib, JsonCache(path)
+    def __init__(self, lib, cache):
+        self.lib, self.cache = lib, cache              # cache: SongCache (song_info), keyed by full names
         self.cv = threading.Condition()
         self.done = 0
         self.running = False
+        self.version = 0                               # goes up with every song looked up (Library.sync_info)
         self.order = []
-        for key, m in lib.meta_seed.items():           # from the Apple library export
-            hit, old = self.cache.get(key)
+        for pair, m in lib.meta_seed.items():          # from the Apple library export, under Apple's names
+            m = {k: v for k, v in m.items() if v is not None}
+            hit, old = self.cache.get(pair)
             if not hit or not old:
-                self.cache.set(key, dict(m, source="library"))
+                self.cache.set(pair, dict(m, source="library"), flush=False)
             elif any(v and not old.get(k) for k, v in m.items()):   # fill in fields added later (album sizes)
-                self.cache.set(key, {**old, **{k: v for k, v in m.items() if v and not old.get(k)}})
+                self.cache.set(pair, {**old, **{k: v for k, v in m.items() if v and not old.get(k)}}, flush=False)
+        self.cache.flush()
 
     def get(self, tid):
+        m = self.cache.song(self.lib, tid)[1]
         key = self.lib.keys[tid]
-        m = self.cache.get(key)[1]
         if m and key in RELEASE_YEAR_CORRECTIONS:
             return dict(m, year=RELEASE_YEAR_CORRECTIONS[key])
         return m
 
+    def _set(self, tid, m):
+        self.cache.set(self.lib.display[tid], m)
+        self.version += 1
+
     def start(self):
-        ms = Counter()
-        for p in self.lib.raw:
-            ms[p[1]] += p[4]
-        self.order = [tid for tid, _ in ms.most_common()]
+        self.order = [tid for tid, in self.lib.q("SELECT tid FROM rt.act GROUP BY tid ORDER BY sum(ms) DESC, min(i)")]
         self.running = True
         threading.Thread(target=self._run, daemon=True).start()
 
     def progress(self):
-        known = sum(1 for tid in self.order if (self.cache.get(self.lib.keys[tid])[0]))
+        known = sum(1 for tid in self.order if self.cache.song(self.lib, tid)[0])
         return {"looked_up": known, "total": len(self.order), "running": self.running}
 
     def _todo(self):
         for tid in self.order:
-            hit, m = self.cache.get(self.lib.keys[tid])
+            hit, m = self.cache.song(self.lib, tid)
             if not hit or (m and m.get("source") == "library" and m.get("apple_id") is None and not m.get("tried")):
                 yield tid
 
@@ -2409,7 +2904,6 @@ class MetaStore:
             else:
                 if not batch:
                     self.running = False
-                    self.cache.save()
                     with self.cv:
                         self.cv.wait(timeout=300)  # sleep until asked for a preview
                     self.running = True
@@ -2429,18 +2923,16 @@ class MetaStore:
             return
         found = {str(r.get("trackId")): r for r in (d or {}).get("results", []) if r.get("wrapperType") == "track"}
         for tid in tids:
-            key = self.lib.keys[tid]
             r = found.get(self.lib.apple_ids[tid])
-            old = self.cache.get(key)[1] or {}
+            old = self.cache.song(self.lib, tid)[1] or {}
             new = _meta_from_itunes(r) if r else {}
-            self.cache.set(key, {**{k: v for k, v in old.items() if v}, **{k: v for k, v in new.items() if v},
-                                 "preview": new.get("preview") or old.get("preview"), "tried": True,
-                                 "source": old.get("source", "itunes")} if (r or old) else None)
+            self._set(tid, {**{k: v for k, v in old.items() if v}, **{k: v for k, v in new.items() if v},
+                            "preview": new.get("preview") or old.get("preview"), "tried": True,
+                            "source": old.get("source", "itunes")} if (r or old) else None)
 
     def fetch(self, tid, interactive=False):
         """Look one song up by name. Returns its info (or None). Interactive lookups
         (someone is waiting, e.g. for a game clip) fail fast instead of backing off."""
-        key = self.lib.keys[tid]
         artist, title = self.lib.display[tid]
         clean = re.sub(r"\s*[\(\[](feat|ft|with)\.?\s[^\)\]]*[\)\]]", "", title, flags=re.I)
         clean = re.sub(r"\s+-\s+.*remaster.*$", "", clean, flags=re.I)
@@ -2464,7 +2956,7 @@ class MetaStore:
                 break
             if best is None and (rt.startswith(want_t) or want_t.startswith(rt)):
                 best = r
-        old = self.cache.get(key)[1] or {}
+        old = self.cache.song(self.lib, tid)[1] or {}
         if best:
             new = _meta_from_itunes(best)
             m = {**{k: v for k, v in old.items() if v and k != "tried"}, **{k: v for k, v in new.items() if v},
@@ -2472,7 +2964,7 @@ class MetaStore:
                  "tried": True, "source": old.get("source", "itunes")}
         else:
             m = dict(old, tried=True) if old else None
-        self.cache.set(key, m)
+        self._set(tid, m)
         return m
 
     def preview(self, tid):
@@ -2602,7 +3094,6 @@ def concert_prep(lib, artist, pids, concert_day, popular):
     n = norm_artist(artist, True)
     art = lib.levels["artist"]
     tids = [t for t, c in enumerate(lib.credits) if n in c]
-    tidset = set(tids)
     gid_of = {k: i for i, k in enumerate(art.keys)}
     main_gid = gid_of.get("a:" + n, -1)
     concert_ts = day_to_ts(concert_day) or time.time()
@@ -2612,17 +3103,15 @@ def concert_prep(lib, artist, pids, concert_day, popular):
     times = [defaultdict(list) for _ in pids]          # track -> play times (this artist only)
     ms_of = [Counter() for _ in pids]
     idx = {p: j for j, p in enumerate(pids)}
-    for p in lib.all_raw:
-        t, tid, pid, src, ms = p[:5]
-        j = idx.get(pid)
-        if j is None or ms < MIN_MS or not t:
-            continue
-        by_artist[j][art.of_track[tid]] += ms
-        if t > last_any[j]:
-            last_any[j] = t
-        if tid in tidset:
-            times[j][tid].append(t)
-            ms_of[j][tid] += ms
+    base = f"SELECT * FROM rt.allp WHERE pid IN {lib.ids(pids)} AND ms >= {MIN_MS} AND ts <> 0"
+    for pid, g, ms in lib.q(f"WITH c AS ({base}) SELECT pid, art, sum(ms) FROM c GROUP BY ALL"):
+        by_artist[idx[pid]][g] = int(ms)
+    for pid, last in lib.q(f"WITH c AS ({base}) SELECT pid, max(ts) FROM c GROUP BY pid"):
+        last_any[idx[pid]] = last
+    for pid, tid, t, ms in lib.q(f"WITH c AS ({base}) SELECT pid, tid, ts, ms FROM c WHERE tid IN {lib.ids(tids)} ORDER BY i"):
+        j = idx[pid]
+        times[j][tid].append(t)
+        ms_of[j][tid] += ms
 
     # several versions of one song (live, remaster…) count together for matching
     by_title = defaultdict(list)
@@ -2717,14 +3206,13 @@ def concert_prep(lib, artist, pids, concert_day, popular):
 def concert_summary(lib, artist, pids):
     """Quick numbers for the concert list: plays and songs per person going."""
     n = norm_artist(artist, True)
-    tids = {t for t, c in enumerate(lib.credits) if n in c}
-    plays, songs = Counter(), defaultdict(set)
+    tids = [t for t, c in enumerate(lib.credits) if n in c]
+    got = {}
     if tids:
-        for p in lib.all_raw:
-            if p[1] in tids and p[2] in pids and p[4] >= 30_000:
-                plays[p[2]] += 1
-                songs[p[2]].add(p[1])
-    return [{"pid": pid, "plays": plays[pid], "songs": len(songs[pid])} for pid in pids]
+        got = {pid: (k, s) for pid, k, s in lib.q(f"""SELECT pid, count(*), count(DISTINCT tid) FROM rt.allp
+                                                      WHERE tid IN {lib.ids(tids)} AND pid IN {lib.ids(pids)}
+                                                      AND ms >= 30000 GROUP BY pid""")}
+    return [{"pid": pid, "plays": got.get(pid, (0, 0))[0], "songs": got.get(pid, (0, 0))[1]} for pid in pids]
 
 
 # ------------------------------------------------------------------ extras --
@@ -2754,60 +3242,55 @@ def _letter(name):
 def _extras(self, lo_ts, hi_ts, sel, minplay_ms, part="all"):
     """part: taste (A–Z, title words, one-hit wonders), sync (telepathy, in-sync days), unusual (sessions),
     or all. Each part is its own request, so the page can show the quick ones first."""
-    lo, hi = self._span(lo_ts, hi_ts)
     art = self.levels["artist"]
     if part == "unusual":
-        return {"people": [{"pid": pid, "unusual": self._unusual(lo, hi, pid, minplay_ms)} for pid in sel]}
+        return {"people": [{"pid": pid, "unusual": self._unusual(lo_ts, hi_ts, pid, minplay_ms)} for pid in sel]}
     pairs = []
     if part in ("sync", "all") and len(sel) > 1:
         for ai in range(len(sel)):
             for bi in range(ai + 1, len(sel)):
-                pairs.append(self._sync_pair(lo, hi, sel[ai], sel[bi], minplay_ms))
+                pairs.append(self._sync_pair(lo_ts, hi_ts, sel[ai], sel[bi], minplay_ms))
     if part == "sync":
         return {"pairs": pairs}
+    c = self._counted(lo_ts, hi_ts, sel, minplay_ms)
+    art_ms, art_top, art_n, plays = defaultdict(Counter), defaultdict(dict), defaultdict(Counter), defaultdict(Counter)
+    for pid, g, ms, n in self.q(f"WITH c AS ({c}) SELECT pid, art, sum(ms), count(*) FROM c GROUP BY ALL ORDER BY min(i)"):
+        art_ms[pid][g], art_n[pid][g] = int(ms), n
+    for pid, g, tid, n in self.q(f"""WITH c AS ({c}),
+            t AS (SELECT pid, art, tid, count(*) AS n, min(i) AS f FROM c GROUP BY ALL)
+            SELECT pid, art, tid, n FROM t QUALIFY row_number() OVER (PARTITION BY pid, art ORDER BY n DESC, f) = 1"""):
+        art_top[pid][g] = (tid, n)
+    for pid, tid, n in self.q(f"WITH c AS ({c}) SELECT pid, tid, count(*) FROM c GROUP BY ALL ORDER BY min(i)"):
+        plays[pid][tid] = n
     people = []
     for pid in sel:
-        art_ms, art_tracks, plays = Counter(), defaultdict(Counter), Counter()
-        for i in range(lo, hi):
-            t, tid, p, src, ms = self.raw[i][:5]
-            if p != pid or ms < minplay_ms or not t:
-                continue
-            g = art.of_track[tid]
-            art_ms[g] += ms
-            art_tracks[g][tid] += 1
-            plays[tid] += 1
-        total = sum(plays.values())
+        total = sum(plays[pid].values())
 
         # A–Z: the top artist for each first letter
         letters = {}
-        for g, ms in art_ms.most_common():
-            if g < 0:
-                continue
+        for g, ms in art_ms[pid].most_common():
             L = _letter(art.title[g])
             if not L:
                 continue
             x = letters.setdefault(L, {"letter": L, "artist": art.title[g], "ms": ms, "n": 0,
-                                       "cover_key": self.keys[art_tracks[g].most_common(1)[0][0]]})
+                                       "cover_key": self.keys[art_top[pid][g][0]]})
             x["n"] += 1
 
         # words in song titles, weighted by plays
         words, dark, light = Counter(), 0, 0
-        for tid, n in plays.items():
-            title = self.display[tid][1]
-            clean = re.sub(r"[\(\[].*?[\)\]]|\s-\s.*$", "", title)
-            for w in set(re.findall(r"[^\W\d_][\w']+", clean.lower())):
-                if len(w) > 2 and w not in TITLE_STOP:
-                    words[w] += n
-            dark += n if DARK.search(clean) else 0
-            light += n if LIGHT.search(clean) else 0
+        for tid, n in plays[pid].items():
+            ws, is_dark, is_light = self.title_words(tid)
+            for w in ws:
+                words[w] += n
+            dark += n if is_dark else 0
+            light += n if is_light else 0
         top_words = [{"word": w, "plays": n} for w, n in words.most_common(24)]
 
         # one-hit wonders: artists you only know for one song
         ohw = []
-        for g, c in art_tracks.items():
-            n_art = sum(c.values())
-            tid, n = c.most_common(1)[0]
-            if g >= 0 and n >= 15 and n / n_art >= 0.9:
+        for g, n_art in art_n[pid].items():
+            tid, n = art_top[pid][g]
+            if n >= 15 and n / n_art >= 0.9:
                 ohw.append((n, self._song(tid, plays=n, share=round(n / n_art, 3), artist_plays=n_art)))
         ohw.sort(key=lambda x: -x[0])
 
@@ -2817,123 +3300,121 @@ def _extras(self, lo_ts, hi_ts, sel, minplay_ms, part="all"):
                        "dark": round(dark / total, 4) if total else 0.0, "light": round(light / total, 4) if total else 0.0,
                        "one_hit": [x for _, x in ohw[:30]]})
         if part == "all":
-            people[-1]["unusual"] = self._unusual(lo, hi, pid, minplay_ms)
+            people[-1]["unusual"] = self._unusual(lo_ts, hi_ts, pid, minplay_ms)
     return {"people": people, "pairs": pairs}
 
 
-def _sync_pair(self, lo, hi, a, b, minplay_ms):
+def _title_words(self, tid):
+    """The words of a song title (without "(feat. …)" and "- Remastered"), and whether it sounds dark / light."""
+    cache = self.__dict__.setdefault("_title_cache", {})
+    hit = cache.get(tid)
+    if hit is None:
+        clean = re.sub(r"[\(\[].*?[\)\]]|\s-\s.*$", "", self.display[tid][1])
+        ws = [w for w in set(re.findall(r"[^\W\d_][\w']+", clean.lower())) if len(w) > 2 and w not in TITLE_STOP]
+        hit = cache[tid] = (ws, bool(DARK.search(clean)), bool(LIGHT.search(clean)))
+    return hit
+
+
+def _telepathy_sql(self, a, b, where, table="rt.act"):
+    """Plays of a and b that came "out of nowhere" (not played for 30+ days by that person) within an hour
+    of the other person's own out-of-nowhere play of the same song: (i, ts, tid, pid, lday, other's ts)."""
+    return f"""WITH c AS (SELECT i, ts, tid, pid, lday FROM {table} WHERE pid IN ({int(a)}, {int(b)}) AND {where}),
+        f AS (SELECT *, lag(ts) OVER (PARTITION BY pid, tid ORDER BY i) AS prev FROM c),
+        g AS (SELECT *, (prev IS NULL OR ts - prev > {30 * DAY}) AS fresh FROM f),
+        h AS (SELECT *,
+                last_value(CASE WHEN pid = {int(a)} THEN ts END IGNORE NULLS) OVER w AS la,
+                last_value(CASE WHEN pid = {int(a)} THEN fresh END IGNORE NULLS) OVER w AS fa,
+                last_value(CASE WHEN pid = {int(b)} THEN ts END IGNORE NULLS) OVER w AS lb,
+                last_value(CASE WHEN pid = {int(b)} THEN fresh END IGNORE NULLS) OVER w AS fb
+              FROM g WINDOW w AS (PARTITION BY tid ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)),
+        e AS (SELECT i, ts, tid, pid, lday, CASE WHEN pid = {int(a)} THEN lb ELSE la END AS lq,
+                     CASE WHEN pid = {int(a)} THEN fb ELSE fa END AS fq, fresh FROM h)
+        SELECT i, ts, tid, pid, lday, lq FROM e WHERE fresh AND lq IS NOT NULL AND ts - lq <= 3600 AND fq"""
+
+
+def _sync_pair(self, lo_ts, hi_ts, a, b, minplay_ms):
     """Telepathy: both played the same song within an hour, neither having played it for 30+ days.
     In sync: the day the two of you played the most of the same songs."""
-    HOUR, GAP = 3600, 30 * DAY
-    last, fresh = {}, {}                      # (pid, tid) -> last play time / whether that play came "out of nowhere"
+    where = f"{self.frame(lo_ts, hi_ts)} AND ms >= {int(minplay_ms)} AND ts <> 0"
     events, seen = [], set()
-    day_songs = {a: defaultdict(set), b: defaultdict(set)}
-    for i in range(lo, hi):
-        t, tid, p, src, ms = self.raw[i][:5]
-        if p not in (a, b) or ms < minplay_ms or not t:
-            continue
-        day_songs[p][self.lday[i]].add(tid)
-        prev = last.get((p, tid))
-        is_fresh = prev is None or t - prev > GAP
-        q = b if p == a else a
-        lq = last.get((q, tid))
-        if is_fresh and lq is not None and t - lq <= HOUR and fresh.get((q, tid)):
-            k = (tid, self.lday[i])
-            if k not in seen:
-                seen.add(k)
-                events.append({**self._song(tid), "first": q, "second": p, "minutes": max(1, round((t - lq) / 60)),
-                               "day": iso_day(t)})
-        last[(p, tid)] = t
-        fresh[(p, tid)] = is_fresh
+    for i, t, tid, p, lday, lq in self.q(self._telepathy_sql(a, b, where) + " ORDER BY i"):
+        k = (tid, lday)
+        if k not in seen:
+            seen.add(k)
+            events.append({**self._song(tid), "first": b if p == a else a, "second": p,
+                           "minutes": max(1, round((t - lq) / 60)), "day": iso_day(t)})
     best, shared_days = None, 0
-    for d, sa in day_songs[a].items():
-        sb = day_songs[b].get(d)
-        if not sb:
-            continue
-        common = sa & sb
-        if common:
-            shared_days += 1
-            if len(sa) >= 5 and len(sb) >= 5:
-                score = len(common) / len(sa | sb)
-                if not best or (score, len(common)) > best[0]:
-                    best = ((score, len(common)), d, common)
+    for d, na, nb, common in self.q(f"""
+            WITH d AS (SELECT DISTINCT pid, lday, tid FROM rt.act WHERE pid IN ({int(a)}, {int(b)}) AND {where}),
+            s AS (SELECT lday, count(*) FILTER (WHERE pid = {int(a)}) AS na, count(*) FILTER (WHERE pid = {int(b)}) AS nb
+                  FROM d GROUP BY lday),
+            x AS (SELECT da.lday, count(*) AS common FROM d da JOIN d db ON da.lday = db.lday AND da.tid = db.tid
+                  WHERE da.pid = {int(a)} AND db.pid = {int(b)} GROUP BY da.lday)
+            SELECT lday, na, nb, common FROM s JOIN x USING (lday) ORDER BY lday"""):
+        shared_days += 1
+        if na >= 5 and nb >= 5:
+            score = common / (na + nb - common)
+            if not best or (score, common) > best[0]:
+                best = ((score, common), d)
     sync = None
     if best:
-        (score, n), d, common = best
+        (score, n), d = best
+        common = [tid for tid, in self.q(f"""SELECT tid FROM rt.act WHERE pid = {int(a)} AND lday = {int(d)} AND {where}
+                                            INTERSECT SELECT tid FROM rt.act WHERE pid = {int(b)} AND lday = {int(d)}
+                                            AND {where}""")]
         sync = {"day": datetime.fromordinal(d).date().isoformat(), "share": round(score, 3), "common": n,
-                "songs": [self._song(tid) for tid in sorted(common, key=lambda t: -len(self.track_plays[t]))[:6]]}
+                "songs": [self._song(tid) for tid in sorted(common, key=lambda t: -self.track_n[t])[:6]]}
     events.reverse()                          # newest first
     return {"a": a, "b": b, "telepathy": events[:40], "telepathy_n": len(events), "shared_days": shared_days, "sync": sync}
 
 
 def _roulette(self, pid, minplay_ms, n=40):
     """Songs you loved (8+ plays) but haven't played in over a year, by the end of your history."""
-    plays, last = Counter(), {}
-    for p in self.raw:
-        if p[2] == pid and p[0] and p[4] >= minplay_ms:
-            plays[p[1]] += 1
-            last[p[1]] = p[0]
-    end = max(last.values(), default=0.0)
-    cands = [(tid, k) for tid, k in plays.items() if k >= 8 and last[tid] < end - 365 * DAY]
+    rows = self.q(f"SELECT tid, count(*), max(ts) FROM rt.act WHERE pid = {int(pid)} AND ts <> 0 "
+                  f"AND ms >= {int(minplay_ms)} GROUP BY tid ORDER BY min(i)")
+    end = max((r[2] for r in rows), default=0.0)
+    cands = [(tid, k, last) for tid, k, last in rows if k >= 8 and last < end - 365 * DAY]
     if not cands:
         return []
     pickd = random.sample(cands, min(n, len(cands)))
-    return [self._song(tid, plays=k, last=iso_day(last[tid]), years=round((end - last[tid]) / (365 * DAY), 1))
-            for tid, k in pickd]
+    return [self._song(tid, plays=k, last=iso_day(last), years=round((end - last) / (365 * DAY), 1))
+            for tid, k, last in pickd]
 
 
-def _unusual(self, lo, hi, pid, minplay_ms, limit=30):
+def _unusual(self, lo_ts, hi_ts, pid, minplay_ms, limit=30):
     """Listening sessions (30+ minutes of silence starts a new one) that don't look like you:
     off your usual taste, full of songs you'd never played, at an hour you're rarely up,
     much longer than usual, one song on loop, or a deep dive into an artist you never touch otherwise."""
     art = self.levels["artist"]
-    first_ever = {}                                   # track -> this person's first play, over the whole history
-    for i in range(0, hi):
-        p = self.raw[i]
-        if p[2] == pid and p[0] and p[1] not in first_ever:
-            first_ever[p[1]] = i
-    sessions, cur = [], None
-    art_ms, art_n, hour_n, total_ms = Counter(), Counter(), Counter(), 0
-    for i in range(lo, hi):
-        t, tid, p, src, ms = self.raw[i][:5]
-        if p != pid or ms < minplay_ms or not t:
-            continue
-        g = art.of_track[tid]
-        art_ms[g] += ms
-        art_n[g] += 1
-        total_ms += ms
-        if self.how[i] != 255:
-            hour_n[self.how[i] % 24] += 1
-        if cur and t - cur["end"] <= 1800:
-            cur["end"] = t
-            cur["idx"].append(i)
-        else:
-            cur = {"start": t, "end": t, "idx": [i]}
-            sessions.append(cur)
-    sessions = [x for x in sessions if len(x["idx"]) >= 5]
-    if len(sessions) < 10 or not total_ms:
+    c = self._counted(lo_ts, hi_ts, (pid,), minplay_ms)
+    total_ms = self.q(f"WITH c AS ({c}) SELECT coalesce(sum(ms), 0) FROM c")[0][0]
+    if not total_ms:
+        return []
+    hour_n = Counter({h: n for h, n in self.q(f"WITH c AS ({c}) SELECT hour, count(*) FROM c GROUP BY hour")})
+    art_n = Counter({g: n for g, n in self.q(f"WITH c AS ({c}) SELECT art, count(*) FROM c GROUP BY art")})
+    pre = f"""WITH c AS ({c}),
+        s AS ({self._seq(c, minplay_ms)}),
+        am AS (SELECT art, sum(ms) AS ms FROM c GROUP BY art),
+        fe AS (SELECT tid, min(i) AS fi FROM rt.act WHERE pid = {int(pid)} AND ts <> 0 GROUP BY tid),
+        ss AS (SELECT sid, count(*) AS n, sum(s.ms) AS ms, min(ts) AS start, max(ts) AS stop, arg_max(s.ms, i) AS last_ms,
+                      arg_min(hour, i) AS hour, arg_min(lday, i) AS lday,
+                      count(*) FILTER (WHERE am.ms / {float(total_ms)!r} < 0.005) AS strange,
+                      count(*) FILTER (WHERE fe.fi = s.i) AS new_n
+               FROM s JOIN am USING (art) JOIN fe USING (tid) GROUP BY sid HAVING count(*) >= 5),
+        tt AS (SELECT sid, tid, count(*) AS k, min(i) AS f FROM s WHERE sid IN (SELECT sid FROM ss) GROUP BY ALL),
+        ta AS (SELECT sid, art, count(*) AS k, min(i) AS f FROM s WHERE sid IN (SELECT sid FROM ss) GROUP BY ALL)"""
+    stats = []
+    for sid, n, ms, start, stop, last_ms, hour, lday, strange, new_n, tid, k, g, kg in self.q(pre + """
+            , t1 AS (SELECT * FROM tt QUALIFY row_number() OVER (PARTITION BY sid ORDER BY k DESC, f) = 1),
+            a1 AS (SELECT * FROM ta QUALIFY row_number() OVER (PARTITION BY sid ORDER BY k DESC, f) = 1)
+            SELECT ss.sid, n, ms, start, stop, last_ms, hour, lday, strange, new_n, t1.tid, t1.k, a1.art, a1.k
+            FROM ss JOIN t1 USING (sid) JOIN a1 USING (sid) ORDER BY ss.sid"""):
+        stats.append({"sid": sid, "n": n, "ms": int(ms), "start": start, "off": strange / n, "new": new_n / n,
+                      "new_n": new_n, "dur": stop - start + last_ms / 1000, "hour": hour, "lday": lday,
+                      "top": (tid, k), "dive": (g, kg)})
+    if len(stats) < 10:
         return []
     all_hours = sum(hour_n.values()) or 1
-
-    stats = []
-    for x in sessions:
-        idx = x["idx"]
-        n = len(idx)
-        tracks, arts, ms_sum, strange = Counter(), Counter(), 0, 0.0
-        new = 0
-        for i in idx:
-            tid, ms = self.raw[i][1], self.raw[i][4]
-            g = art.of_track[tid]
-            tracks[tid] += 1
-            arts[g] += 1
-            ms_sum += ms
-            share = art_ms[g] / total_ms
-            strange += 1.0 if share < 0.005 else 0.0   # a play of an artist that's under 0.5% of your listening
-            new += first_ever.get(tid) == i
-        x.update(n=n, tracks=tracks, arts=arts, ms=ms_sum, off=strange / n, new=new / n, new_n=new,
-                 dur=x["end"] - x["start"] + self.raw[idx[-1]][4] / 1000,
-                 hour=self.how[idx[0]] % 24 if self.how[idx[0]] != 255 else None)
-        stats.append(x)
 
     def pctl(key):
         vals = sorted(x[key] for x in stats)
@@ -2958,28 +3439,35 @@ def _unusual(self, lo, hi, pid, minplay_ms, limit=30):
             tags.append({"kind": "long", "emoji": "🏃", "text": f"a {x['dur'] / 3600:.1f}-hour marathon "
                                                                  f"({round(x['dur'] / max(med_dur, 1))}× your usual)"})
             score += 1.5
-        tid, k = x["tracks"].most_common(1)[0]
+        tid, k = x["top"]
         if k >= 6 and k / x["n"] >= 0.6:
             tags.append({"kind": "loop", "emoji": "🔁", "text": f"“{self.display[tid][1]}” {k} times"})
             score += 1.5
-        g, kg = x["arts"].most_common(1)[0]
-        if g >= 0 and kg >= 5 and kg / art_n[g] >= 0.8:
+        g, kg = x["dive"]
+        if kg >= 5 and kg / art_n[g] >= 0.8:
             tags.append({"kind": "dive", "emoji": "🕳️", "text": f"a deep dive into {art.title[g]}: "
                                                                  f"{round(kg / art_n[g] * 100)}% of all your plays of them"})
             score += 2.0
-        if not tags:
-            continue
-        i0 = x["idx"][0]
-        out.append((score + 0.1 * math.log1p(x["n"]), {
-            "start": iso_day(x["start"]), "day": datetime.fromordinal(self.lday[i0]).date().isoformat(),
-            "hour": x["hour"], "songs": x["n"], "ms": x["ms"], "tags": tags,
-            "artists": [art.title[g] for g, _ in x["arts"].most_common(3) if g >= 0],
-            "top": [self._song(t, plays_here=c) for t, c in x["tracks"].most_common(5)]}))
+        if tags:
+            out.append((score + 0.1 * math.log1p(x["n"]), x, tags))
     out.sort(key=lambda z: -z[0])
-    return [z for _, z in out[:limit]]
+    out = out[:limit]
+    # the top songs and artists, only for the sessions that made the list
+    shown = self.ids(x["sid"] for _, x, _ in out)
+    songs, artists = defaultdict(list), defaultdict(list)
+    for sid, tid, k in self.q(pre + f""" SELECT sid, tid, k FROM tt WHERE sid IN {shown}
+            QUALIFY row_number() OVER (PARTITION BY sid ORDER BY k DESC, f) <= 5 ORDER BY sid, k DESC, f"""):
+        songs[sid].append(self._song(tid, plays_here=k))
+    for sid, g in self.q(pre + f""" SELECT sid, art FROM ta WHERE sid IN {shown}
+            QUALIFY row_number() OVER (PARTITION BY sid ORDER BY k DESC, f) <= 3 ORDER BY sid, k DESC, f"""):
+        artists[sid].append(art.title[g])
+    return [{"start": iso_day(x["start"]), "day": datetime.fromordinal(x["lday"]).date().isoformat(),
+             "hour": x["hour"], "songs": x["n"], "ms": x["ms"], "tags": tags,
+             "artists": artists[x["sid"]], "top": songs[x["sid"]]} for _, x, tags in out]
 
 
 Library._extras, Library._sync_pair, Library._roulette, Library._unusual = _extras, _sync_pair, _roulette, _unusual
+Library.title_words, Library._telepathy_sql = _title_words, _telepathy_sql
 
 
 # ------------------------------------------------------------------- moods --
@@ -3063,29 +3551,50 @@ def analyze_lyrics(text):
 
 class MoodStore:
     PAUSE = 1.5                                        # seconds between songs: lrclib is a free community service
+    ANALYZER = 1                                       # bump when analyze_lyrics changes: songs are analysed again
 
     def __init__(self, lib, lyrics):
         self.lib, self.lyrics = lib, lyrics
-        self.cache = {}                                # track key -> analysis (or None: no lyrics)
+        self.cache = {}                                # track id -> analysis (or None: no lyrics)
         self.lock = threading.Lock()
+        # analyses of the stored lyrics, kept in the store under the same (artist, full title)
+        self.saved = {(a, t): json.loads(x) for a, t, x in lib.store.q(
+            "SELECT artist, title, analysis FROM lyrics_analysis WHERE version = ?", [self.ANALYZER])}
+        self.unsaved = {}
         self.running, self.version, self.enabled = False, 0, False
         self.urgent = deque()                          # songs to look up before the rest (lyrics arena)
-        plays = Counter(p[1] for p in lib.all_raw if p[4] >= 30_000)
-        self.order = [tid for tid, n in plays.most_common() if n >= 3]     # songs worth looking up, most played first
+        self.synced, self.synced_version = {}, None    # what rt.tlyr / rt.twords hold
+        # songs worth looking up, most played first
+        self.order = [tid for tid, in lib.q("SELECT tid FROM rt.allp WHERE ms >= 30000 GROUP BY tid "
+                                            "HAVING count(*) >= 3 ORDER BY count(*) DESC, min(i)")]
 
     def song(self, tid):
         """The analysis for a song, if its lyrics have been looked up."""
-        key = self.lib.keys[tid]
         with self.lock:
-            if key in self.cache:
-                return self.cache[key]
-        hit, text = self.lyrics.get(key)
-        if not hit:
+            if tid in self.cache:
+                return self.cache[tid]
+        pair, text = self.lyrics.song_pair(self.lib, tid)
+        if pair is None:
             return None
-        a = analyze_lyrics(text)
         with self.lock:
-            self.cache[key] = a
+            known = pair in self.saved
+            a = self.saved.get(pair)
+        if not known:
+            a = analyze_lyrics(text)
+        with self.lock:
+            if not known:
+                self.saved[pair] = self.unsaved[pair] = a
+            self.cache[tid] = a
         return a
+
+    def save(self):
+        with self.lock:
+            items, self.unsaved = list(self.unsaved.items()), {}
+        if items:
+            self.lib.store.write("""INSERT OR REPLACE INTO lyrics_analysis SELECT unnest($a::VARCHAR[]),
+                                    unnest($t::VARCHAR[]), $v, unnest($x::VARCHAR[])""",
+                                 {"a": [p[0] for p, _ in items], "t": [p[1] for p, _ in items], "v": self.ANALYZER,
+                                  "x": [json.dumps(x, ensure_ascii=False) for _, x in items]})
 
     def start(self):
         self.enabled = self.running = True
@@ -3097,7 +3606,7 @@ class MoodStore:
             return                                     # --no-lyrics-scan: only fetch what someone opens
         with self.lock:
             queued = set(self.urgent)
-            self.urgent.extend(t for t in tids if t not in queued and not self.lyrics.get(self.lib.keys[t])[0])
+            self.urgent.extend(t for t in tids if t not in queued and not self.lyrics.song(self.lib, t)[0])
             restart = not self.running and self.urgent
             if restart:
                 self.running = True
@@ -3118,14 +3627,13 @@ class MoodStore:
         yield from urgent()
 
     def progress(self):
-        done = sum(1 for tid in self.order if self.lyrics.get(self.lib.keys[tid])[0])
+        done = sum(1 for tid in self.order if self.lyrics.song(self.lib, tid)[0])
         return {"done": done, "total": len(self.order), "running": self.running}
 
     def _run(self):
         n = 0
         for tid in self._todo():
-            key = self.lib.keys[tid]
-            if self.lyrics.get(key)[0]:
+            if self.lyrics.song(self.lib, tid)[0]:
                 continue
             artist, title = self.lib.display[tid]
             try:
@@ -3133,20 +3641,82 @@ class MoodStore:
             except Exception:
                 time.sleep(30)                         # offline or rate-limited: back off, try the next one later
                 continue
-            self.lyrics.set(key, text)
+            self.lyrics.set((artist, title), text)
             with self.lock:
-                self.cache.pop(key, None)
+                self.cache.pop(tid, None)
+                self.saved.pop((artist, title), None)
             n += 1
             if n % 25 == 0:
                 self.version += 1                      # lets cached mood stats refresh as more songs come in
-                self.lyrics.save()
             time.sleep(self.PAUSE)
         self.version += 1
-        self.lyrics.save()
         with self.lock:
             self.running = bool(self.urgent)
         if self.running:                               # asked for more while finishing up
             threading.Thread(target=self._run, daemon=True).start()
+
+    def sync(self):
+        """Copy the lyrics analyses into rt.tlyr (language, length, mood mix per song) and rt.twords
+        (the words of each song's lyrics), so the mood stats are SQL joins. Only songs whose analysis
+        changed since last time are written."""
+        lib = self.lib
+        with lib.sync_lock:
+            if self.synced_version == self.version:
+                return
+            version = self.version
+            changed = {}
+            for tid in range(len(lib.keys)):
+                a = self.song(tid)
+                if a is not self.synced.get(tid):
+                    changed[tid] = a
+            self.save()
+            if not changed:
+                self.synced_version = version
+                return
+            L = {k: [] for k in ("tid", "inst", "lang", "nw", "uniq", "has", "top", "share", *MOOD_IDS)}
+            W = {"tid": [], "word": [], "c": []}
+            for tid, a in changed.items():
+                if not a:
+                    continue
+                L["tid"].append(tid)
+                L["inst"].append(a["inst"])
+                L["lang"].append(a["lang"])
+                L["nw"].append(a["n"])
+                L["uniq"].append(a["uniq"])
+                L["has"].append(bool(a["mood"]))
+                top = max(a["mood"].items(), key=lambda kv: kv[1]) if a["mood"] else (None, None)
+                L["top"].append(top[0])
+                L["share"].append(top[1])
+                for m in MOOD_IDS:
+                    L[m].append(float(a["mood"].get(m, 0.0)))
+                if not a["inst"]:
+                    for w, c in a["words"].items():
+                        W["tid"].append(tid)
+                        W["word"].append(w)
+                        W["c"].append(c)
+            cur = lib.store.cursor()
+            cur.execute("BEGIN")
+            try:
+                gone = list(changed)
+                cur.execute("DELETE FROM rt.tlyr WHERE tid IN (SELECT unnest($t::INTEGER[]))", {"t": gone})
+                cur.execute("DELETE FROM rt.twords WHERE tid IN (SELECT unnest($t::INTEGER[]))", {"t": gone})
+                if L["tid"]:
+                    moods = ", ".join(f"unnest(${m}::DOUBLE[])" for m in MOOD_IDS)
+                    cur.execute(f"""INSERT INTO rt.tlyr SELECT unnest($tid::INTEGER[]), unnest($inst::BOOLEAN[]),
+                                    unnest($lang::VARCHAR[]), unnest($nw::INTEGER[]), unnest($uniq::INTEGER[]),
+                                    unnest($has::BOOLEAN[]), unnest($top::VARCHAR[]), unnest($share::DOUBLE[]), {moods}""", L)
+                if W["tid"]:
+                    cur.execute("INSERT INTO rt.twords SELECT unnest($tid::INTEGER[]), unnest($word::VARCHAR[]), "
+                                "unnest($c::INTEGER[])", W)
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+            self.synced.update(changed)
+            self.synced_version = version
+
+
+MOOD_IDS = tuple(m for m, _, _ in MOODS)
 
 
 def mood_mix(store, tids_plays):
@@ -3162,72 +3732,79 @@ def mood_mix(store, tids_plays):
     return ({m: round(acc[m] / with_mood, 4) for m, _, _ in MOODS} if with_mood else {}), with_mood, total
 
 
+def _mix_sql(group):
+    """SQL: per person and group, the plays, the plays with a mood and the sum of each mood share."""
+    sums = ", ".join(f"coalesce(sum(m_{m}) FILTER (WHERE has), 0)" for m in MOOD_IDS)
+    return f"SELECT pid, {group}, count(*), count(*) FILTER (WHERE has), {sums} FROM c GROUP BY ALL"
+
+
+def _mix(with_mood, sums):
+    return {m: round(v / with_mood, 4) for m, v in zip(MOOD_IDS, sums)} if with_mood else {}
+
+
 def _lyrics_stats(self, lo_ts, hi_ts, sel, minplay_ms, store, version):
     """Moods and lyrics words for each person: mood mix, top songs per mood, moods by time of day,
     by season and by month, the words you hear most, and a few lyric records."""
-    lo, hi = self._span(lo_ts, hi_ts)
+    store.sync()
+    c = f"""WITH c AS (SELECT a.i, a.pid, a.tid, a.hour, a.lyear, a.lmonth, l.tid IS NOT NULL AS analysed, l.inst,
+                              l.lang, l.nw, l.uniq, coalesce(l.has, FALSE) AS has, l.top, l.share,
+                              {", ".join(f"l.m_{m}" for m in MOOD_IDS)}
+                       FROM ({self._counted(lo_ts, hi_ts, sel, minplay_ms)}) a LEFT JOIN rt.tlyr l USING (tid))"""
+    P = {pid: {"plays": 0, "with_mood": 0, "analysed": 0, "inst": 0, "heard": 0, "vocab": 0, "mix": {},
+               "parts": {}, "seasons": {}, "months": [], "langs": [], "words": [], "top": defaultdict(list),
+               "wordy": [], "rep": []} for pid in sel}
+    for pid, _, total, wm, *sums in self.q(c + " " + _mix_sql("0")):
+        P[pid].update(plays=total, with_mood=wm, mix=_mix(wm, sums))
+    for pid, b, total, wm, *sums in self.q(c + " " + _mix_sql("hour // 3").replace("FROM c", "FROM c WHERE hour IS NOT NULL")):
+        P[pid]["parts"][b] = (_mix(wm, sums), total, wm)
+    for pid, s, total, wm, *sums in self.q(c + " " + _mix_sql("(lmonth % 12) // 3")):
+        P[pid]["seasons"][s] = (_mix(wm, sums), total, wm)
+    for pid, y, m, total, wm, *sums in self.q(c + " " + _mix_sql("lyear, lmonth").replace("GROUP BY ALL",
+                                                                                            "GROUP BY ALL ORDER BY 2, 3")):
+        if wm >= 10:
+            P[pid]["months"].append({"month": f"{y:04d}-{m:02d}", "mix": _mix(wm, sums), "with_mood": wm})
+    for pid, analysed, inst, heard in self.q(c + """ SELECT pid, count(*) FILTER (WHERE analysed),
+            count(*) FILTER (WHERE inst), coalesce(sum(nw) FILTER (WHERE NOT inst), 0) FROM c GROUP BY pid"""):
+        P[pid].update(analysed=analysed, inst=inst, heard=int(heard))
+    for pid, lang, n in self.q(c + " SELECT pid, lang, count(*) FROM c WHERE analysed AND NOT inst "
+                                   "GROUP BY ALL ORDER BY pid, count(*) DESC, min(i)"):
+        P[pid]["langs"].append({"lang": lang, "plays": n})
+    per_tid = c + """, t AS (SELECT pid, tid, count(*) AS n, min(i) AS f, any_value(nw) AS nw, any_value(uniq) AS uniq,
+                                    any_value(top) AS top, any_value(share) AS share
+                             FROM c WHERE analysed AND NOT inst GROUP BY ALL)"""
+    for pid, vocab in self.q(per_tid + " SELECT t.pid, count(DISTINCT w.word) FROM t JOIN rt.twords w USING (tid) GROUP BY t.pid"):
+        P[pid]["vocab"] = vocab
+    for pid, w, n in self.q(per_tid + """ , ws AS (SELECT t.pid, w.word, sum(least(w.c, 3) * t.n) AS n, min(t.f) AS f
+                                                  FROM t JOIN rt.twords w USING (tid) GROUP BY ALL)
+            SELECT pid, word, n FROM ws QUALIFY row_number() OVER (PARTITION BY pid ORDER BY n DESC, f, word) <= 60
+            ORDER BY pid, n DESC, f, word"""):
+        P[pid]["words"].append({"word": w, "n": int(n)})
+    for pid, top, tid, n, share in self.q(per_tid + """ SELECT pid, top, tid, n, share FROM t WHERE top IS NOT NULL
+            QUALIFY row_number() OVER (PARTITION BY pid, top ORDER BY n DESC, share DESC, tid DESC) <= 12
+            ORDER BY pid, top, n DESC, share DESC, tid DESC"""):
+        P[pid]["top"][top].append(self._song(tid, plays=n, share=share))
+    for pid, tid, nw in self.q(per_tid + """ SELECT pid, tid, nw FROM t WHERE nw >= 80
+            QUALIFY row_number() OVER (PARTITION BY pid ORDER BY nw DESC, tid DESC) <= 5 ORDER BY pid, nw DESC, tid DESC"""):
+        P[pid]["wordy"].append(self._song(tid, words=nw))
+    for pid, tid, nw, uniq in self.q(per_tid + """ SELECT pid, tid, nw, uniq FROM t WHERE nw >= 80
+            QUALIFY row_number() OVER (PARTITION BY pid ORDER BY uniq / nw, f) <= 5 ORDER BY pid, uniq / nw, f"""):
+        P[pid]["rep"].append(self._song(tid, words=nw, unique=uniq))
     people = []
     for pid in sel:
-        plays, by_part, by_season, by_month = Counter(), [Counter() for _ in DAYPARTS], [Counter() for _ in range(4)], defaultdict(Counter)
-        for i in range(lo, hi):
-            t, tid, p, src, ms = self.raw[i][:5]
-            if p != pid or ms < minplay_ms or not t:
-                continue
-            plays[tid] += 1
-            if self.how[i] != 255:
-                by_part[(self.how[i] % 24) // 3][tid] += 1
-            d = datetime.fromordinal(self.lday[i])
-            by_season[(d.month % 12) // 3][tid] += 1
-            by_month[f"{d.year:04d}-{d.month:02d}"][tid] += 1
-        mix, with_mood, total = mood_mix(store, plays.items())
-
-        per_mood = defaultdict(list)
-        words, heard, vocab, langs, inst = Counter(), 0, set(), Counter(), 0
-        wordy, repetitive, analysed = [], [], 0
-        for tid, n in plays.items():
-            a = store.song(tid)
-            if not a:
-                continue
-            analysed += n
-            if a["inst"]:
-                inst += n
-                continue
-            langs[a["lang"]] += n
-            heard += a["n"] * n
-            vocab.update(a["words"])
-            for w, c in a["words"].items():
-                words[w] += min(c, 3) * n               # repeated choruses don't drown out everything else
-            if a["mood"]:
-                m, share = max(a["mood"].items(), key=lambda kv: kv[1])
-                per_mood[m].append((n, share, tid))
-            if a["n"] >= 80:
-                wordy.append((a["n"], tid))
-                repetitive.append((a["uniq"] / a["n"], tid, a))
-        moods_top = {m: [self._song(tid, plays=n, share=share) for n, share, tid in sorted(v, reverse=True)[:12]]
-                     for m, v in per_mood.items()}
-        wordy.sort(reverse=True)
-        repetitive.sort(key=lambda x: x[0])
+        p = P[pid]
         parts = []
         for b, (part_id, name, emoji) in enumerate(DAYPARTS):
-            mx, wm, tot = mood_mix(store, by_part[b].items())
+            mx, tot, wm = p["parts"].get(b, ({}, 0, 0))
             parts.append({"id": part_id, "name": name, "emoji": emoji, "mix": mx, "plays": tot, "with_mood": wm})
         seasons = []
         for s, (sid, name, emoji) in enumerate(self.SEASONS):
-            mx, wm, tot = mood_mix(store, by_season[s].items())
+            mx, tot, wm = p["seasons"].get(s, ({}, 0, 0))
             seasons.append({"id": sid, "name": name, "emoji": emoji, "mix": mx, "plays": tot, "with_mood": wm})
-        months = []
-        for k in sorted(by_month):
-            mx, wm, tot = mood_mix(store, by_month[k].items())
-            if wm >= 10:
-                months.append({"month": k, "mix": mx, "with_mood": wm})
         people.append({
-            "pid": pid, "plays": total, "with_mood": with_mood, "analysed": analysed, "mix": mix, "top": moods_top,
-            "parts": parts, "seasons": seasons, "months": months,
-            "words": [{"word": w, "n": c} for w, c in words.most_common(60)],
-            "heard": heard, "vocab": len(vocab), "instrumental": inst,
-            "langs": [{"lang": l, "plays": c} for l, c in langs.most_common()],
-            "wordiest": [self._song(tid, words=n) for n, tid in wordy[:5]],
-            "repetitive": [self._song(tid, words=a["n"], unique=a["uniq"]) for r, tid, a in repetitive[:5]],
+            "pid": pid, "plays": p["plays"], "with_mood": p["with_mood"], "analysed": p["analysed"], "mix": p["mix"],
+            "top": dict(p["top"]), "parts": parts, "seasons": seasons, "months": p["months"],
+            "words": p["words"], "heard": p["heard"], "vocab": p["vocab"], "instrumental": p["inst"],
+            "langs": p["langs"], "wordiest": p["wordy"], "repetitive": p["rep"],
         })
     return {"moods": [{"id": m, "name": n, "emoji": e} for m, n, e in MOODS], "people": people,
             "progress": store.progress()}
@@ -3236,25 +3813,248 @@ def _lyrics_stats(self, lo_ts, hi_ts, sel, minplay_ms, store, version):
 Library._lyrics_stats = _lyrics_stats
 
 
+# ----------------------------------------------------------------- wrapped --
+# The year in review: one calendar year (or 5 or 10 of them) of one or more people, told as a story.
+#
+# Top songs and artists are ranked like a Formula 1 season, not by raw plays. Every week is a race:
+# the songs are ranked by their plays that week, and the top 10 get 25, 18, 15, 12, 10, 8, 6, 4, 2, 1
+# points (songs tied on plays share the points of the places they tie for). The points are multiplied
+# by how big the race was: log2(1 + contested plays), where contested plays are that week's plays
+# minus the leader's lead over the runner-up. A song played 200 times in one week and never again
+# wins one race, and since its lead doesn't make the race any bigger, not even a big one. Two songs
+# fighting it out make the biggest races. The season's champion is the song with the most points;
+# total plays, then the earliest play, break ties. Artists race the same way, by the plays of all
+# their songs.
+
+F1_POINTS = (25, 18, 15, 12, 10, 8, 6, 4, 2, 1)
+REMINISCENCE_AGE = 17          # people love the music of their late teens most: the "reminiscence bump"
+
+
+def _f1_sql(c_sql, key):
+    """SQL (a WITH list ending in `pts`) scoring every week as a race between the values of `key`:
+    pts(lyear, w, k, n, ms, f, rk, tie, p, wgt) = plays, listening, first play, rank, how many share it,
+    points and the week's weight. Weeks are cut at the year boundary, so every race is inside one year."""
+    return f"""WITH c AS ({c_sql}),
+        wk AS (SELECT lyear, date_trunc('week', ldate) AS w, {key} AS k, count(*) AS n, sum(ms) AS ms, min(i) AS f
+               FROM c WHERE {key} IS NOT NULL GROUP BY ALL),
+        r AS (SELECT *, rank() OVER (PARTITION BY lyear, w ORDER BY n DESC) AS rk,
+                     count(*) OVER (PARTITION BY lyear, w, n) AS tie FROM wk),
+        wt AS (SELECT lyear, w, sum(n) - max(n) + coalesce(max(n) FILTER (WHERE rk > 1 OR tie > 1), 0) AS contested
+               FROM r GROUP BY ALL),
+        pts AS (SELECT r.*, coalesce(list_sum(list_slice({list(F1_POINTS)}, rk, rk + tie - 1)), 0) / tie AS p,
+                       log2(1 + contested) AS wgt
+                FROM r JOIN wt USING (lyear, w))"""
+
+
+def _standings(self, c_sql, key, limit=10, by_year=False):
+    """The season's standings: [(k, score, plays, ms, wins, podiums, top10 weeks, weeks played)],
+    best first, for the whole period or ({year: [...]} with by_year) per year."""
+    grp = "lyear, k" if by_year else "k"
+    rows = self.q(_f1_sql(c_sql, key) + f"""
+        , s AS (SELECT {grp}, sum(p * wgt) AS score, sum(n) AS plays, sum(ms) AS ms,
+                       count(*) FILTER (WHERE rk = 1) AS wins, count(*) FILTER (WHERE rk <= 3) AS podiums,
+                       count(*) FILTER (WHERE rk <= 10) AS top10, count(*) AS weeks, min(f) AS f
+                FROM pts GROUP BY {grp})
+        SELECT {grp}, score, plays, ms, wins, podiums, top10, weeks FROM s
+        QUALIFY row_number() OVER ({'PARTITION BY lyear ' if by_year else ''}ORDER BY score DESC, plays DESC, f) <= {int(limit)}
+        ORDER BY {'lyear, ' if by_year else ''}score DESC, plays DESC, f""")
+    if not by_year:
+        return [(k, float(sc), int(n), int(ms), w, pod, t10, wk) for k, sc, n, ms, w, pod, t10, wk in rows]
+    out = defaultdict(list)
+    for y, k, sc, n, ms, w, pod, t10, wk in rows:
+        out[y].append((k, float(sc), int(n), int(ms), w, pod, t10, wk))
+    return out
+
+
+def _listening_age(self, c_sql, end_year):
+    """How old you listen, by the reminiscence bump: the 5 release years you listened to most (by time)
+    are centred on `peak`; people love the music of their late teens most, so you listen like someone
+    who was 17 in `peak`. Plus the most played song from those years. None without enough known release years."""
+    rows = self.q(f"""WITH c AS ({c_sql})
+        SELECT f.year, sum(c.ms) FROM c JOIN rt.tinfo f USING (tid)
+        WHERE f.year > 1900 AND f.year <= c.lyear + 1 GROUP BY ALL""")
+    by_year = {int(y): int(ms) for y, ms in rows}
+    known = sum(by_year.values())
+    if known < 3_600_000:                                # under an hour of songs with a known year
+        return None
+    peak = max(by_year, key=lambda y: (sum(by_year.get(y + d, 0) for d in range(-2, 3)), y))
+    window = sum(by_year.get(peak + d, 0) for d in range(-2, 3))
+    avg = sum(y * ms for y, ms in by_year.items()) / known
+    hit = self.q(f"""WITH c AS ({c_sql}) SELECT c.tid FROM c JOIN rt.tinfo f USING (tid)
+                     WHERE f.year BETWEEN {peak - 2} AND {peak + 2} GROUP BY c.tid ORDER BY count(*) DESC, min(c.i) LIMIT 1""")
+    return {"age": max(end_year - peak + REMINISCENCE_AGE, 5), "peak": peak, "from": peak - 2, "to": peak + 2,
+            "window_share": window / known, "avg_year": round(avg), "known_ms": known,
+            "song": self._song(hit[0][0]) if hit else None}
+
+
+def _wrapped(self, end_year, span, sel, minplay_ms, meta, meta_version, moods, mood_version):
+    """Everything the year in review shows, for the calendar years end_year - span + 1 .. end_year."""
+    self.sync_info(meta)
+    moods.sync()
+    y0, y1 = end_year - span + 1, end_year
+    art = self.levels["artist"]
+
+    def counted(a, b):
+        return (f"SELECT i, pid, tid, art, ms, ts, ldate, lday, lyear, lmonth, hour FROM rt.act "
+                f"WHERE pid IN {self.ids(sel)} AND ts <> 0 AND ms >= {int(minplay_ms)} AND lyear BETWEEN {a} AND {b}")
+    c = counted(y0, y1)
+
+    tot = self.q(f"""WITH c AS ({c}) SELECT count(*), coalesce(sum(ms), 0), count(DISTINCT tid), count(DISTINCT art),
+                     count(DISTINCT lday), min(ldate), max(ldate) FROM c""")[0]
+    plays, ms, n_songs, n_artists, n_days, first_day, last_day = tot
+    if not plays:
+        return {"year": end_year, "span": span, "from": y0, "to": y1, "empty": True}
+
+    def receipt(row, song=True):
+        k, score, n, ms_, wins, podiums, top10, weeks = row
+        rec = {"points": round(score), "plays": n, "minutes": round(ms_ / 60000), "wins": wins,
+               "podiums": podiums, "top10": top10, "weeks": weeks}
+        if song:
+            return self._song(k, **rec)
+        tid = self._artist_top(c, k)
+        return {"title": art.title[k], "key": art.keys[k], "cover_key": self.keys[tid] if tid is not None else None,
+                "top_song": self._song(tid) if tid is not None else None, **rec}
+
+    song_rows = _standings(self, c, "tid")
+    songs = [receipt(r) for r in song_rows]
+    artists = [receipt(r, False) for r in _standings(self, c, "art")]
+    for a in artists:                                    # how much of the listening went to this artist
+        a["share"] = a["minutes"] * 60000 / ms
+
+    # what raw plays alone would have crowned (to show what the points change)
+    by_plays = self.q(f"WITH c AS ({c}) SELECT tid, count(*) FROM c GROUP BY tid ORDER BY count(*) DESC, min(i) LIMIT 1")
+    plays_king = self._song(by_plays[0][0], plays=by_plays[0][1]) if by_plays else None
+
+    # the champion's season: its plays week by week, and where it finished each week
+    journey = []
+    if songs:
+        tid0 = song_rows[0][0]
+        for w, n, rk in self.q(_f1_sql(c, "tid") + f" SELECT w, n, rk FROM pts WHERE k = {int(tid0)} ORDER BY w"):
+            journey.append({"week": w.date().isoformat() if hasattr(w, "date") else w.isoformat(), "plays": n,
+                            "rank": rk})
+        first = self.q(f"WITH c AS ({c}) SELECT min(ldate) FROM c WHERE tid = {int(tid0)}")[0][0]
+        songs[0]["first_day"] = first.isoformat() if first else None
+
+    # the first song of the period (Wrapped's "intro track") and the biggest day
+    tid_first, day_first = self.q(f"WITH c AS ({c}) SELECT tid, ldate FROM c ORDER BY i LIMIT 1")[0]
+    big = self.q(f"""WITH c AS ({c}), d AS (SELECT ldate, sum(ms) AS ms, count(*) AS n FROM c GROUP BY ldate
+                     ORDER BY ms DESC, ldate LIMIT 1)
+                     SELECT d.ldate, d.ms, d.n, (SELECT tid FROM c WHERE c.ldate = d.ldate GROUP BY tid
+                                                 ORDER BY count(*) DESC, min(i) LIMIT 1) FROM d""")[0]
+
+    # artists heard for the first time (by these people) in the period, best first
+    fresh = (f"art IN (SELECT art FROM rt.act WHERE pid IN {self.ids(sel)} AND ts <> 0 AND ms >= {int(minplay_ms)} "
+             f"GROUP BY art HAVING min(lyear) >= {y0})")
+    new = self.q(f"WITH c AS ({c}) SELECT count(DISTINCT art) FROM c WHERE {fresh}")[0][0]
+    new_top = None
+    for a in _standings(self, f"{c} AND {fresh}", "art", 1):
+        new_top = receipt(a, False)
+
+    # genres, by listening time, of the songs whose genre is known
+    g_rows = self.q(f"""WITH c AS ({c}) SELECT f.genre, sum(c.ms) FROM c JOIN rt.tinfo f USING (tid)
+                        WHERE f.genre <> '' GROUP BY ALL ORDER BY 2 DESC, min(c.i)""")
+    g_known = sum(int(x) for _, x in g_rows) or 1
+    genres = [{"genre": g, "share": int(x) / g_known, "minutes": round(int(x) / 60000)} for g, x in g_rows[:5]]
+    for g in genres:
+        g["song"] = None
+        hit = self.q(f"""WITH c AS ({c}) SELECT c.tid FROM c JOIN rt.tinfo f USING (tid) WHERE f.genre = $g
+                         GROUP BY c.tid ORDER BY count(*) DESC, min(c.i) LIMIT 1""", {"g": g["genre"]})
+        if hit:
+            g["song"] = self._song(hit[0][0])
+
+    # listening age, now and the period before
+    age = _listening_age(self, c, y1)
+    prev_c = counted(y0 - span, y1 - span)
+    prev_ms = self.q(f"WITH c AS ({prev_c}) SELECT coalesce(sum(ms), 0) FROM c")[0][0]
+    prev_age = _listening_age(self, prev_c, y1 - span) if prev_ms else None
+
+    # the top song of each recent release year, by its points (then plays) in this period
+    ry0, ry1 = y1 - 9, y1
+    rel = []
+    s_all = _f1_sql(c, "tid") + """, s AS (SELECT k AS tid, sum(p * wgt) AS score, sum(n) AS plays, min(f) AS f
+                                         FROM pts GROUP BY k)"""
+    for yr, tid, score, n in self.q(s_all + f""" SELECT f.year, s.tid, s.score, s.plays FROM s JOIN rt.tinfo f USING (tid)
+            WHERE f.year BETWEEN {ry0} AND {ry1} AND s.plays >= 2
+            QUALIFY row_number() OVER (PARTITION BY f.year ORDER BY s.score DESC, s.plays DESC, s.f) = 1
+            ORDER BY f.year DESC"""):
+        rel.append({"year": yr, "song": self._song(tid, points=round(float(score)), plays=int(n))})
+
+    # moods from the lyrics: the mix, the songs that sound most like the top moods, and the mood of each month
+    lyr = f"""WITH c AS (SELECT a.i, a.pid, a.tid, a.lyear, a.lmonth, coalesce(l.has, FALSE) AS has, l.top, l.share,
+                                {", ".join(f"l.m_{m}" for m in MOOD_IDS)}
+                         FROM ({c}) a LEFT JOIN rt.tlyr l USING (tid))"""
+    sums = ", ".join(f"coalesce(sum(m_{m}) FILTER (WHERE has), 0)" for m in MOOD_IDS)
+    _, wm, *s = self.q(lyr + f" SELECT count(*), count(*) FILTER (WHERE has), {sums} FROM c")[0]
+    mix = _mix(wm, s)
+    mood = {"mix": mix, "coverage": wm / plays, "moods": [{"id": m, "name": n, "emoji": e} for m, n, e in MOODS],
+            "months": [], "songs": {}}
+    if mix:
+        for m in sorted(mix, key=lambda m: -mix[m])[:3]:
+            hit = self.q(lyr + f""" SELECT tid, count(*) AS n, any_value(share) FROM c WHERE top = '{m}'
+                                    GROUP BY tid ORDER BY n DESC, min(i) LIMIT 1""")
+            if hit:
+                mood["songs"][m] = self._song(hit[0][0], plays=hit[0][1])
+        for y, mo, n, wmm, *ss in self.q(lyr + f""" SELECT lyear, lmonth, count(*), count(*) FILTER (WHERE has), {sums}
+                                                 FROM c GROUP BY ALL ORDER BY 1, 2"""):
+            mm = _mix(wmm, ss)
+            if wmm >= 10:                            # the month's mood: the one most above the period's usual
+                top = max(mm, key=lambda m: (mm[m] / mix[m] if mix[m] else 0, m))
+                mood["months"].append({"month": f"{y:04d}-{mo:02d}", "mood": top, "mix": mm})
+
+    out = {
+        "year": end_year, "span": span, "from": y0, "to": y1, "empty": False,
+        "minutes": round(ms / 60000), "plays": plays, "songs_n": n_songs, "artists_n": n_artists, "days": n_days,
+        "first_day": first_day.isoformat(), "last_day": last_day.isoformat(),
+        "prev": {"minutes": round(prev_ms / 60000), "age": prev_age["age"] if prev_age else None,
+                 "from": y0 - span, "to": y1 - span},
+        "songs": songs, "artists": artists, "plays_king": plays_king, "journey": journey,
+        "intro": self._song(tid_first, day=day_first.isoformat()),
+        "big_day": {"day": big[0].isoformat(), "minutes": round(big[1] / 60000), "plays": big[2],
+                    "song": self._song(big[3]) if big[3] is not None else None},
+        "new_artists": new, "new_top": new_top,
+        "genres": genres, "genres_n": len(g_rows), "genre_coverage": g_known / ms if g_rows else 0,
+        "age": age, "release_years": rel, "mood": mood,
+        "formula": {"points": list(F1_POINTS), "bump": REMINISCENCE_AGE},
+    }
+
+    if span > 1:                                         # the time machine: each year's champions
+        ys = _standings(self, c, "tid", 1, by_year=True)
+        ya = _standings(self, c, "art", 1, by_year=True)
+        mins = dict(self.q(f"WITH c AS ({c}) SELECT lyear, round(sum(ms) / 60000) FROM c GROUP BY lyear"))
+        gy = {y: g for y, g in self.q(f"""WITH c AS ({c}) SELECT c.lyear, f.genre FROM c JOIN rt.tinfo f USING (tid)
+                    WHERE f.genre <> '' GROUP BY c.lyear, f.genre
+                    QUALIFY row_number() OVER (PARTITION BY c.lyear ORDER BY sum(c.ms) DESC, min(c.i)) = 1""")}
+        out["years"] = [{"year": y, "minutes": int(mins.get(y, 0)), "genre": gy.get(y),
+                         "song": receipt(ys[y][0]) if ys.get(y) else None,
+                         "artist": receipt(ya[y][0], False) if ya.get(y) else None}
+                        for y in range(y0, y1 + 1) if mins.get(y)]
+    return out
+
+
+def _artist_top(self, c_sql, g):
+    """The artist's most played song in the counted plays c_sql (or None)."""
+    hit = self.q(f"WITH c AS ({c_sql}) SELECT tid FROM c WHERE art = {int(g)} GROUP BY tid ORDER BY count(*) DESC, "
+                 f"min(i) LIMIT 1")
+    return hit[0][0] if hit else None
+
+
+Library._wrapped = _wrapped
+Library._artist_top = _artist_top
+
+
 # ------------------------------------------------------------------ versus --
 # Two people, one artist: who's the bigger fan? A few rounds (plays, hours, songs, fan since,
 # streak, biggest day, loyalty, lately), who owns which song, and both timelines.
 
-def _in_frame(t, lo_ts, hi_ts):
-    return t and (lo_ts is None or t >= lo_ts) and (hi_ts is None or t < hi_ts)
-
-
 def versus_suggestions(lib, a, b, lo_ts, hi_ts, limit=10):
     """Artists both people play, closest fights first (weighted by how much they're played)."""
     art = lib.levels["artist"]
-    c = {a: Counter(), b: Counter()}
-    for p in lib.all_raw:
-        if p[2] in c and p[4] >= 30_000 and _in_frame(p[0], lo_ts, hi_ts):
-            c[p[2]][art.of_track[p[1]]] += 1
     out = []
-    for g, na in c[a].items():
-        nb = c[b].get(g, 0)
-        if g >= 0 and min(na, nb) >= 10:
+    for g, na, nb in lib.q(f"""SELECT art, count(*) FILTER (WHERE pid = {int(a)}), count(*) FILTER (WHERE pid = {int(b)})
+                               FROM rt.allp WHERE pid IN ({int(a)}, {int(b)}) AND ms >= 30000 AND ts <> 0
+                               AND {lib.frame(lo_ts, hi_ts)}
+                               GROUP BY art ORDER BY min(i) FILTER (WHERE pid = {int(a)}) NULLS LAST"""):
+        if min(na, nb) >= 10:
             close = 1 - abs(na - nb) / (na + nb)
             out.append((close * math.log1p(na + nb), {"artist": art.title[g], "a": na, "b": nb}))
     out.sort(key=lambda x: -x[0])
@@ -3262,8 +4062,8 @@ def versus_suggestions(lib, a, b, lo_ts, hi_ts, limit=10):
 
 
 def _data_span(lib, pid):
-    ts = [p[0] for p in lib.all_raw if p[2] == pid and p[0]]
-    return (ts[0], ts[-1]) if ts else (0.0, 0.0)
+    first, last = lib.q(f"SELECT min(ts), max(ts) FROM rt.allp WHERE pid = {int(pid)} AND ts <> 0")[0]
+    return (first, last) if first else (0.0, 0.0)
 
 
 def versus(lib, artist, a, b, lo_ts, hi_ts, overlap=False):
@@ -3275,37 +4075,30 @@ def versus(lib, artist, a, b, lo_ts, hi_ts, overlap=False):
     if overlap and both[0] < both[1]:                # only the time both histories cover
         lo_ts = both[0] if lo_ts is None else max(lo_ts, both[0])
         hi_ts = both[1] if hi_ts is None else min(hi_ts, both[1])
-    tids = {t for t, c in enumerate(lib.credits) if n in c}
+    tids = [t for t, c in enumerate(lib.credits) if n in c]
     art = lib.levels["artist"]
     gid_of = {k: i for i, k in enumerate(art.keys)}
     main_gid = gid_of.get("a:" + n, -1)
     side = {pid: {"plays": 0, "ms": 0, "first": 0.0, "last": 0.0, "songs": Counter(), "days": Counter(),
-                  "months": Counter(), "all_ms": 0, "by_artist": Counter(), "data_first": 0.0, "data_last": 0.0,
-                  "night": 0}
+                  "months": Counter(), "all_ms": 0, "by_artist": Counter(), "data_first": span[pid][0],
+                  "data_last": span[pid][1], "night": 0}
             for pid in (a, b)}
-    for i, p in enumerate(lib.all_raw):
-        t, tid, pid, src, ms = p[:5]
-        s = side.get(pid)
-        if s is None or not t:
-            continue
-        if not s["data_first"]:
-            s["data_first"] = t
-        s["data_last"] = t
-        if ms < 30_000 or not _in_frame(t, lo_ts, hi_ts):
-            continue
-        s["all_ms"] += ms
-        s["by_artist"][art.of_track[tid]] += ms
-        if tid not in tids:
-            continue
+    base = (f"SELECT * FROM rt.allp WHERE pid IN ({int(a)}, {int(b)}) AND ts <> 0 AND ms >= 30000 "
+            f"AND {lib.frame(lo_ts, hi_ts)}")
+    for pid, g, ms in lib.q(f"WITH c AS ({base}) SELECT pid, art, sum(ms) FROM c GROUP BY ALL ORDER BY min(i)"):
+        side[pid]["by_artist"][g] = int(ms)
+        side[pid]["all_ms"] += int(ms)
+    for t, tid, pid, ms, ldate, hour in lib.q(f"WITH c AS ({base}) SELECT ts, tid, pid, ms, ldate, hour FROM c "
+                                              f"WHERE tid IN {lib.ids(tids)} ORDER BY i"):
+        s = side[pid]
         s["plays"] += 1
         s["ms"] += ms
         s["first"] = s["first"] or t
         s["last"] = t
         s["songs"][tid] += 1
-        s["days"][lib.all_lday[i]] += 1
-        s["months"][datetime.fromordinal(lib.all_lday[i]).strftime("%Y-%m")] += 1
-        how = lib.all_how[i]
-        if how != 255 and how % 24 < 4:
+        s["days"][ldate.toordinal()] += 1
+        s["months"][ldate.strftime("%Y-%m")] += 1
+        if hour is not None and hour < 4:
             s["night"] += 1
 
     # "lately" is the 90 days before both histories end (or the end of the time frame)
@@ -3313,9 +4106,10 @@ def versus(lib, artist, a, b, lo_ts, hi_ts, overlap=False):
     if hi_ts is not None:
         ref = min(ref, hi_ts)
     lately = {pid: 0 for pid in (a, b)}
-    for i, p in enumerate(lib.all_raw):
-        if p[2] in lately and p[1] in tids and p[4] >= 30_000 and ref - 90 * DAY < p[0] <= ref:
-            lately[p[2]] += 1
+    for pid, k in lib.q(f"""SELECT pid, count(*) FROM rt.allp WHERE pid IN ({int(a)}, {int(b)}) AND tid IN {lib.ids(tids)}
+                            AND ms >= 30000 AND ts > {float(ref - 90 * DAY)!r}::DOUBLE AND ts <= {float(ref)!r}::DOUBLE
+                            GROUP BY pid"""):
+        lately[pid] = k
 
     def streak(days):
         best, cur, prev = 0, 0, None
@@ -3529,7 +4323,7 @@ class ArenaStore:
         self.lib, self.lyrics, self.meta, self.moods, self.path = lib, lyrics, meta, moods, path
         self.lock = threading.Lock()
         self.busy = threading.Lock()                   # one history pass at a time (the others wait and reuse it)
-        self.lang = {}                                 # track key -> (lyrics text identity, language)
+        self.lang = {}                                 # track id -> (lyrics text identity, language)
         self.songs, self.artists = set(), set()        # blocked track keys / normalized artist names
         self.version = 0
         self.pools = OrderedDict()
@@ -3566,15 +4360,14 @@ class ArenaStore:
 
     def language(self, tid):
         """The language of a song's cached lyrics, or "unknown" when they haven't been fetched yet."""
-        key = self.lib.keys[tid]
-        hit, text = self.lyrics.get(key)
+        hit, text = self.lyrics.song(self.lib, tid)
         if not hit:
             return "unknown"
-        old = self.lang.get(key)
+        old = self.lang.get(tid)
         if old and old[0] is text:
             return old[1]
         lang = lyrics_language(text)
-        self.lang[key] = (text, lang)
+        self.lang[tid] = (text, lang)
         return lang
 
     def history(self, a, b):
@@ -3646,41 +4439,55 @@ def _arena_facts(lst, ymd):
 
 
 def arena_history(lib, a, b):
-    """One pass over the history for two people: per person and song the facts (_arena_facts), the
-    songs in the order each person first played them, when each history ends, and telepathy (both
-    reached for a song within an hour, after neither had played it for a month). Plays under 30 s
-    don't count. Hidden and blocked songs are left out later, per pool."""
+    """One SQL pass over the history for two people: per person and song the facts the packs and stories
+    use (plays, first and last play, plays per year, the biggest day, the densest 60 days, the longest
+    gap, night / summer / winter plays), the songs in the order each person first played them, when
+    each history ends, and telepathy (both reached for a song within an hour, after neither had played
+    it for a month). Plays under 30 s don't count. Hidden and blocked songs are left out later, per pool."""
     MIN_MS = 30_000
-    ymd = {}                                           # local day ordinal -> (year, month)
-    plays = {a: defaultdict(list), b: defaultdict(list)}
-    end = {a: 0.0, b: 0.0}
+    win_s = 60 * DAY
+    c = f"SELECT i, ts, tid, pid, lday, lyear, lmonth, hour FROM rt.allp WHERE pid IN ({int(a)}, {int(b)}) " \
+        f"AND ts <> 0 AND ms >= {MIN_MS}"
+    facts = {a: {}, b: {}}
     first_seen = {a: [], b: []}
-    last_play, fresh, telepathy = {}, {}, {}
-    for i, p in enumerate(lib.all_raw):
-        t, tid, pid, src, ms = p[:5]
-        if pid not in plays or not t or ms < MIN_MS:
-            continue
-        lday = lib.all_lday[i]
-        if lday not in ymd:
-            d = datetime.fromordinal(lday)
-            ymd[lday] = (d.year, d.month)
-        mine = plays[pid][tid]
-        if not mine:
-            first_seen[pid].append(tid)
-        hour = lib.all_how[i]
-        mine.append((t, lday, hour % 24 if hour != 255 else -1))
-        if t > end[pid]:
-            end[pid] = t
-        if a != b:
-            prev = last_play.get((pid, tid))
-            is_fresh = prev is None or t - prev > 30 * DAY
-            other = b if pid == a else a
-            lo = last_play.get((other, tid))
-            if is_fresh and lo is not None and t - lo <= 3600 and fresh.get((other, tid)) and tid not in telepathy:
-                telepathy[tid] = (max(1, round((t - lo) / 60)), iso_day(t))
-            last_play[(pid, tid)] = t
-            fresh[(pid, tid)] = is_fresh
-    facts = {pid: {tid: _arena_facts(lst, ymd) for tid, lst in plays[pid].items()} for pid in plays}
+    end = {a: 0.0, b: 0.0}
+    years = defaultdict(Counter)
+    for pid, tid, y, k in lib.q(f"WITH c AS ({c}) SELECT pid, tid, lyear, count(*) FROM c GROUP BY ALL ORDER BY pid, tid, lyear"):
+        years[(pid, tid)][y] = k
+    for (pid, tid, n, first, last, night, summer, winter, win, wstart, wend, day, day_n, gap, gap_k) in lib.q(f"""
+            WITH c AS ({c}),
+            w AS (SELECT *, (row_number() OVER t - 1) AS k, ts - lag(ts) OVER t AS gap,
+                         count(*) OVER r AS win, min(ts) OVER r AS wstart
+                  FROM c WINDOW t AS (PARTITION BY pid, tid ORDER BY i),
+                                r AS (PARTITION BY pid, tid ORDER BY ts RANGE BETWEEN {win_s} PRECEDING AND CURRENT ROW)),
+            base AS (SELECT pid, tid, count(*) AS n, min(ts) AS first, max(ts) AS last, min(i) AS f,
+                            count(*) FILTER (WHERE hour >= 0 AND hour < 4) AS night,
+                            count(*) FILTER (WHERE lmonth IN (6, 7, 8)) AS summer,
+                            count(*) FILTER (WHERE lmonth IN (12, 1, 2)) AS winter
+                     FROM c GROUP BY ALL),
+            wn AS (SELECT pid, tid, win, wstart, ts AS wend FROM w
+                   QUALIFY row_number() OVER (PARTITION BY pid, tid ORDER BY win DESC, k) = 1),
+            dy AS (SELECT pid, tid, lday, count(*) AS dn FROM c GROUP BY pid, tid, lday
+                   QUALIFY row_number() OVER (PARTITION BY pid, tid ORDER BY count(*) DESC, min(i)) = 1),
+            gp AS (SELECT pid, tid, gap, k FROM w WHERE gap > 0
+                   QUALIFY row_number() OVER (PARTITION BY pid, tid ORDER BY gap DESC, k) = 1)
+            SELECT base.pid, base.tid, n, first, last, night, summer, winter, win, wstart, wend, dy.lday, dn, gp.gap, gp.k
+            FROM base JOIN wn USING (pid, tid) JOIN dy USING (pid, tid) LEFT JOIN gp USING (pid, tid)
+            ORDER BY base.f"""):
+        yc = years[(pid, tid)]
+        facts[pid][tid] = {"n": n, "first": first, "last": last, "years": yc,
+                           "peak": yc.most_common(1)[0][0], "day": day, "day_n": day_n,
+                           "win": win, "win_at": (wstart, wend), "gap": gap or 0.0,
+                           "after_gap": n - gap_k if gap_k else 0,
+                           "night": night, "summer": summer, "winter": winter}
+        first_seen[pid].append(tid)
+        end[pid] = max(end[pid], last)
+    telepathy = {}
+    if a != b:
+        for i, t, tid, p, lday, lq in lib.q(lib._telepathy_sql(a, b, f"ts <> 0 AND ms >= {MIN_MS}", "rt.allp")
+                                            + " ORDER BY i"):
+            if tid not in telepathy:
+                telepathy[tid] = (max(1, round((t - lq) / 60)), iso_day(t))
     return {"facts": facts, "end": end, "first_seen": first_seen, "telepathy": telepathy}
 
 
@@ -4137,7 +4944,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/extras": self.api_extras, "/api/roulette": self.api_roulette, "/api/moods": self.api_moods,
                 "/api/cover": self.api_cover, "/api/lyrics": self.api_lyrics,
                 "/api/arena": self.api_arena, "/api/arena/lyrics": self.api_arena_lyrics,
-                "/api/arena/block": self.api_arena_block,
+                "/api/arena/block": self.api_arena_block, "/api/wrapped": self.api_wrapped,
             }.get(url.path)
             if route:
                 if url.path in self.UNLOCKED:
@@ -4237,7 +5044,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "Unknown item"}, 404)
         lvl, gid = self.lib.key_index[qs.get("k", "")]
         tids = lvl.members[gid] if lvl.name != "track" else [gid]
-        mix, with_mood, _ = mood_mix(self.moods, [(t, max(1, len(self.lib.track_plays[t]))) for t in tids])
+        mix, with_mood, _ = mood_mix(self.moods, [(t, max(1, self.lib.track_n[t])) for t in tids])
         if mix:
             d["mood"] = {"mix": mix, "moods": [{"id": m, "name": n, "emoji": e} for m, n, e in MOODS]}
         self.send_json(d)
@@ -4375,6 +5182,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(self.lib.lyrics_stats(day_to_ts(c["frm"]), day_to_ts(c["to"], end=True), tuple(c["people"]),
                                              int(c["minplay_s"] * 1000), self.moods, self.moods.version))
 
+    def api_wrapped(self, qs):
+        """?people=<ids>&year=<last calendar year>&span=<how many years, 1-20>&minplay=<seconds>"""
+        c = self.common(qs)
+        year = int(self.num(qs, "year", datetime.now().year, 1990, datetime.now().year + 1))
+        span = int(self.num(qs, "span", 1, 1, 20))
+        self.send_json(self.lib.wrapped(year, span, tuple(c["people"]), int(c["minplay_s"] * 1000),
+                                        self.meta, self.meta.version, self.moods, self.moods.version))
+
     def api_roulette(self, qs):
         c = self.common(qs)
         self.send_json({"songs": self.lib._roulette(c["people"][0], int(c["minplay_s"] * 1000))})
@@ -4456,8 +5271,7 @@ class Handler(BaseHTTPRequestHandler):
         c = self.concerts.get(qs.get("id", ""))
         if not c:
             return self.send_json({"error": "No such concert"}, 404)
-        n = norm_artist(c["artist"], True)
-        popular, pop_err = self._cached("pop:" + n, 3 * DAY, lambda: fetch_popular(c["artist"]))
+        popular, pop_err = self._cached("pop:" + c["artist"], 3 * DAY, lambda: fetch_popular(c["artist"]))
         with Handler.data_lock.read():
             pids = self._concert_pids(c)
             prep = concert_prep(self.lib, c["artist"], pids, c["date"], popular)
@@ -4509,15 +5323,14 @@ class Handler(BaseHTTPRequestHandler):
         tid = self._track_key(qs)
         if tid is None:
             return
-        key = self.lib.keys[tid]
-        hit, url = self.covers.get(key)
+        hit, url = self.covers.song(self.lib, tid)
         if not hit:
             artist, title = self.lib.display[tid]
             try:
                 url = lookup_cover(self.lib.uris[tid], artist, title, self.lib.apple_ids[tid])
             except Exception as e:
                 return self.send_json({"error": f"Cover lookup failed: {e}"}, 503, {"Cache-Control": "no-store"})
-            self.covers.set(key, url)
+            self.covers.set((artist, title), url)
         if url:
             if qs.get("s") == "small":                    # thumbnails for tiny squares (eras grid)
                 url = url.replace("600x600bb", "100x100bb").replace("/ab67616d00001e02", "/ab67616d00004851")
@@ -4553,15 +5366,14 @@ class Handler(BaseHTTPRequestHandler):
         tid = self._track_key(qs)
         if tid is None:
             return                                     # (already answered: unknown song)
-        key = self.lib.keys[tid]
-        hit, text = self.lyrics.get(key)
+        hit, text = self.lyrics.song(self.lib, tid)
         if not hit:
             artist, title = self.lib.display[tid]
             try:
                 text = lookup_lyrics(artist, title)
             except Exception as e:
                 return self.send_json({"error": f"Couldn't reach lrclib.net: {e}"}, 502)
-            self.lyrics.set(key, text)
+            self.lyrics.set((artist, title), text)
         self.send_json({"text": text or None, "lang": lyrics_language(text) if text else None})
 
     def api_arena_block(self, qs):
@@ -4575,15 +5387,14 @@ class Handler(BaseHTTPRequestHandler):
         if not found or found[0].name != "track":
             return self.send_json({"error": "Lyrics are only available for songs"}, 404)
         tid = found[1]
-        key = self.lib.keys[tid]
-        hit, text = self.lyrics.get(key)
+        hit, text = self.lyrics.song(self.lib, tid)
         if not hit:
             artist, title = self.lib.display[tid]
             try:
                 text = lookup_lyrics(artist, title)
             except Exception as e:
                 return self.send_json({"error": f"Couldn't reach lrclib.net: {e}"}, 502)
-            self.lyrics.set(key, text)
+            self.lyrics.set((artist, title), text)
         self.send_json({"text": text or None})
 
     # -- static files
@@ -4615,10 +5426,12 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--web", default=os.path.join(HERE, "web"), help="folder with index.html, app.js, style.css")
-    ap.add_argument("--covers-cache", default="covers_cache.json")
+    ap.add_argument("--db", default="music.duckdb",
+                    help="the DuckDB file with the imported histories and everything looked up per song")
     ap.add_argument("--covers-dir", default="covers", help="folder where cover images are saved after the first download")
-    ap.add_argument("--lyrics-cache", default="lyrics_cache.json")
-    ap.add_argument("--meta-cache", default="meta_cache.json", help="genres, years, lengths, previews")
+    ap.add_argument("--covers-cache", default="covers_cache.json", help="old cover cache, imported once into --db")
+    ap.add_argument("--lyrics-cache", default="lyrics_cache.json", help="old lyrics cache, imported once into --db")
+    ap.add_argument("--meta-cache", default="meta_cache.json", help="old music info cache, imported once into --db")
     ap.add_argument("--hidden", default="hidden_artists.json", help="artists left out of all stats (edited from the page)")
     ap.add_argument("--concerts", default="concerts.json", help="your upcoming concerts (edited from the page)")
     ap.add_argument("--arena-blocklist", default="arena_blocklist.json",
@@ -4644,35 +5457,61 @@ def main():
         except Exception:
             ap.error(f"unknown time zone: {args.tz}")
 
-    lib = Library(fuzzy=not args.strict, tz=tz, tidal_local=args.tidal_times_local)
-    if args.spotify or args.tidal:
-        pid = lib.person(args.name)
-        print(f"{args.name}:")
-        load_person(args.spotify + args.tidal, lib, pid)
+    store = Store(args.db)
+    lib = Library(store, fuzzy=not args.strict, tz=tz, tidal_local=args.tidal_times_local)
+    blocks = [(args.name, args.spotify + args.tidal)] if args.spotify or args.tidal else []
     for name, *paths in args.person:
         if not paths:
             ap.error(f"--person {name}: give at least one file or folder after the name")
+        blocks.append((name, paths))
+    parts = []
+    t0 = time.time()
+    for name, paths in blocks:
         pid = lib.person(name)
         print(f"{name}:")
-        load_person(paths, lib, pid)
-    t0 = time.time()
+        found = classify(iter_entries(paths))
+        did, files = fingerprint(found)
+        known = store.dataset(did)
+        if known:                                      # the very same files were read before: reuse them
+            notes, plays = known
+            out = write_missing(name, notes["missing"]) if notes.get("missing") else None
+            for msg, err in notes.get("notes", []):
+                if out and notes.get("missing_file"):
+                    msg = msg.replace(notes["missing_file"], out)
+                print(msg, file=sys.stderr if err else sys.stdout)
+            print(f"  (same files as before: {plays:,} plays taken from {args.db})")
+        else:
+            ds = Dataset(name)
+            read_person(found, ds)
+            store.add_dataset(did, ds, files)
+        parts.append((did, pid))
+    store.prune({d for d, _ in parts})
+    t1 = time.time()
     hidden = load_hidden(args.hidden)
-    lib.finalize(hidden)
+    lib.finalize(parts, hidden)
     Handler.hidden_path = args.hidden
     m = lib.meta()
     print(f"Indexed {m['tracks']:,} songs, {m['artists']:,} artists, {m['albums']:,} albums "
-          f"in {time.time() - t0:.1f}s; history {m['first']} to {m['last']}")
+          f"in DuckDB in {time.time() - t1:.1f}s (histories ready in {t1 - t0:.1f}s); "
+          f"history {m['first']} to {m['last']}")
     if lib.undated:
         print(f"  ! {lib.undated:,} plays had no readable date; they only count toward 'all time'")
     if lib.hidden:
         print(f"Hidden artists: {', '.join(h['title'] for h in m['hidden'])} ({lib.hidden_tracks:,} songs left out)")
 
     Handler.lib = lib
-    Handler.covers = JsonCache(args.covers_cache)
+    Handler.covers = cover_cache(store)
     Handler.cover_files = CoverFiles(args.covers_dir)
-    Handler.lyrics = JsonCache(args.lyrics_cache)
-    Handler.meta = MetaStore(lib, args.meta_cache)
+    Handler.lyrics = lyrics_cache(store)
+    info = info_cache(store)
+    for cache, path, what in ((Handler.covers, args.covers_cache, "cover links"), (Handler.lyrics, args.lyrics_cache, "lyrics"),
+                              (info, args.meta_cache, "music info entries")):
+        n = cache.import_json(lib, path, [d for d, _ in parts])
+        if n:
+            print(f"  Imported {n:,} {what} from {path} into {args.db} (under each song's full artist and title)")
+    Handler.meta = MetaStore(lib, info)
     Handler.moods = MoodStore(lib, Handler.lyrics)
+    threading.Thread(target=Handler.moods.sync, daemon=True).start()   # mood tables, before the page asks
     if not args.no_lyrics_scan:
         Handler.moods.start()
     Handler.concerts = ConcertStore(args.concerts)
@@ -4680,17 +5519,23 @@ def main():
     warm = threading.Timer(10, Handler.arena.warm_up, args=(Handler.idle, Handler.data_lock))   # once the page has loaded
     warm.daemon = True
     warm.start()
-    Handler.concert_cache = JsonCache("concert_cache.json")
-    for k in [k for k in Handler.concert_cache.data if k.startswith("set:")]:   # never keep setlists around
-        del Handler.concert_cache.data[k]
-        Handler.concert_cache.dirty += 1
-    Handler.concert_cache.save()
+    Handler.concert_cache = Lookups(store)
+    Handler.concert_cache.drop("set:")                 # never keep setlists around
     if not args.no_music_info:
         Handler.meta.start()
     Handler.web_root = os.path.realpath(args.web)
     Handler.verbose = args.verbose
     if not os.path.isfile(os.path.join(Handler.web_root, "index.html")):
         sys.exit(f"Can't find index.html in {Handler.web_root} (use --web to point at it)")
+
+    def stop(*_):                                      # closing the window / kill: still save the store cleanly
+        raise KeyboardInterrupt
+    for sig in ("SIGTERM", "SIGBREAK", "SIGHUP"):
+        if hasattr(signal, sig):
+            try:
+                signal.signal(getattr(signal, sig), stop)
+            except (ValueError, OSError):
+                pass
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '') else args.host}:{args.port}/"
@@ -4702,10 +5547,13 @@ def main():
     except KeyboardInterrupt:
         print("\nStopping, saving caches…")
     finally:
-        Handler.covers.save()
-        Handler.lyrics.save()
-        Handler.meta.cache.save()
         srv.server_close()
+        store.close()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # everything is saved; skip the interpreter's teardown, where DuckDB's Python binding prints
+        # "nanobind: leaked ..." noise about its own objects
+        os._exit(0)
 
 
 if __name__ == "__main__":

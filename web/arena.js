@@ -4,15 +4,15 @@
 // pack, floor by floor (Easy → Medium → Hard → Impossible), with refreshes, events and power-ups. With
 // every pick the drafter also chooses the lyric lines the guesser gets. At the end each deck becomes a
 // lyric sheet to write on paper; playing on screen (the presenter shows the lines, the guesser names the
-// song, every extra line costs a star) is optional. The song pool (English lyrics only) comes from /api/arena.
+// song, every extra line lowers the points) is optional. The song pool (English lyrics only) comes from /api/arena.
 // Uses helpers from app.js, fun.js and more.js (esc, enc, cover, pname, getJSON, toast, audibleStart …).
 
 const AR_KEY = "music-stats-arena-v1", AR_HOF = "music-stats-arena-hof";
 const AR_TIERS = [
-  {id: "easy", name: "Easy", emoji: "🌱", points: 1, start: 2},
-  {id: "medium", name: "Medium", emoji: "🔥", points: 2, start: 2},
-  {id: "hard", name: "Hard", emoji: "💀", points: 3, start: 1},
-  {id: "impossible", name: "Impossible", emoji: "👹", points: 4, start: 1},
+  {id: "easy", name: "Easy", emoji: "🌱", points: 1, start: 2, max: 4},     // top score: points × 3
+  {id: "medium", name: "Medium", emoji: "🔥", points: 2, start: 2, max: 4},  // start: lines shown at first; max: in all
+  {id: "hard", name: "Hard", emoji: "💀", points: 3, start: 1, max: 3},
+  {id: "impossible", name: "Impossible", emoji: "👹", points: 4, start: 1, max: 3},
 ];
 const AR_RARITY = [
   {id: "common", name: "Common", bonus: 0},
@@ -22,8 +22,11 @@ const AR_RARITY = [
 ];
 const AR_PACK_SIZE = [3, 3, 4, 4];                 // songs in a pack, by the pack's rarity (Wildcard: 5)
 const AR_FAMILY_WEIGHT = [1, 0.85, 0.6, 0.35];     // how often a pack of each rarity comes up
-const AR_MAX_PENALTY = 6;                          // hints + wrong guesses before a song is lost
-const AR_HUM_AFTER = 3;                            // hint lines before the presenter may hum it (−1 pt); the sheet's hints if fewer
+const AR_MAX_LINES = 6;                            // lines the drafter can give one song, in all
+const AR_MAX_START = 4;                            // lines shown at first, at most
+const AR_TRIES = 3;                                // guesses per song: the third wrong one loses it
+const AR_HUM_COST = 1;                             // points off when the presenter hums the song
+const AR_PAST = "music-stats-arena-past";          // songs drafted in earlier runs, per guesser: not offered again
 const AR_EVENT_CHANCE = {chest: 0.03, mystery: 0.03, trader: 0.02};   // per pick, at most one between two treasures
 const AR_TREASURES = 4;                            // treasure after each fifth of the draft (the last fifth has none)
 const AR_ARTIST_CAP = 3;                           // songs per artist in one deck
@@ -49,17 +52,20 @@ const AR_POWERUPS = {
   scout: {emoji: "🔭", name: "Spyglass", when: "draft", text: "See which floor this pack is for."},
   compass: {emoji: "🧭", name: "Compass", when: "draft", text: "Choose the floor of this pick: the pack is swapped for one from that floor."},
   gem: {emoji: "💎", name: "Polished gem", when: "draft", text: "Swap this pack for an Epic or Legendary one."},
-  // for guessing
-  artist: {emoji: "🎤", name: "Who sings?", when: "play", text: "Reveal the artist."},
-  year: {emoji: "📅", name: "Calendar", when: "play", text: "Reveal the release year."},
-  album: {emoji: "💿", name: "Liner notes", when: "play", text: "Reveal the album."},
-  initials: {emoji: "🔤", name: "Initials", when: "play", text: "Reveal the first letter of every word in the title."},
-  chorus: {emoji: "🎶", name: "Chorus", when: "play", text: "Hear the chorus line, for free."},
-  hum: {emoji: "🎵", name: "Hum it", when: "play", text: "3 seconds of the song (on paper: the presenter hums it)."},
-  fifty: {emoji: "⚖️", name: "Fifty-fifty", when: "play", text: "Two titles, one of them right. Picking the wrong one is a wrong guess."},
-  shield: {emoji: "🛡️", name: "Shield", when: "play", text: "The next wrong guess costs nothing."},
-  rewind: {emoji: "🩹", name: "Second chance", when: "play", text: "Take back one hint or wrong guess."},
-  double: {emoji: "✖️", name: "Double down", when: "play", text: "Before the first hint: double the floor points if you get it with at most one hint or wrong guess, none at all if not."},
+  // for guessing. The strong ones (line: true) come instead of the next line: the song is then worth what the
+  // next line would have left it, and that line is never shown. The others are free. (Fifty-fifty and the song
+  // clip are gone: too strong.)
+  artist: {emoji: "🎤", name: "Who sings?", when: "play", line: true, text: "Instead of the next line: the artist."},
+  album: {emoji: "💿", name: "Liner notes", when: "play", line: true, text: "Instead of the next line: the album."},
+  initials: {emoji: "🔤", name: "Initials", when: "play", line: true, text: "Instead of the next line: the first letter of every word in the title."},
+  chorus: {emoji: "🎶", name: "Chorus", when: "play", line: true, text: "Instead of the next line: the chorus (the line repeated most)."},
+  year: {emoji: "📅", name: "Calendar", when: "play", text: "The release year."},
+  words: {emoji: "🔢", name: "Word count", when: "play", text: "How many words the title has."},
+  memory: {emoji: "📼", name: "Memory lane", when: "play", text: "The year you played it most, and how often you played it."},
+  warm: {emoji: "🌡️", name: "Warm or cold", when: "play", text: "After your next wrong guess, the presenter says whether you had the right band."},
+  shield: {emoji: "🛡️", name: "Shield", when: "play", text: "Your next wrong guess doesn’t count."},
+  rewind: {emoji: "🩹", name: "Second chance", when: "play", text: "Take back a wrong guess, or what your last line cost (the line stays)."},
+  double: {emoji: "✖️", name: "Double down", when: "play", text: "Before any extra line or guess: double the points if you get it with the first lines, first try; none at all if not."},
   veto: {emoji: "🙅", name: "Veto", when: "play", text: "Send a song back: the presenter has to play another one of the same floor instead."},
 };
 const AR_DRAFT_ITEMS = Object.keys(AR_POWERUPS).filter(k => AR_POWERUPS[k].when === "draft");
@@ -97,8 +103,16 @@ function arWeighted(items, weightOf) {
 const arName = pid => esc(pname(pid));
 const arTier = t => AR_TIERS[t];
 const arRar = r => AR_RARITY[r] || AR_RARITY[0];
-const arStars = n => "★".repeat(n) + "☆".repeat(3 - n);
-const arPU = id => AR_POWERUPS[id];
+const arStars = n => "★".repeat(n) + "☆".repeat(3 - n);   // results saved before the points ladder
+// What a song is worth: the floor's top score (×2 for the boss song) with the first lines, then less with
+// every extra line, in even steps, never below 1. 6 points, 1 line at first, 3 in all: 6 · 4 · 2.
+const arSteps = (start, max) => Math.max(1, (max ?? start) - start + 1);
+function arLadder(tier, start, max, boss) {
+  const top = arTier(tier).points * 3 * (boss ? 2 : 1), len = arSteps(start, max);
+  return Array.from({length: len}, (_, i) => Math.max(1, Math.round(top * (len - i) / len)));
+}
+const arLadderText = (tier, start, max, boss) => arLadder(tier, start, max, boss).join(" → ");
+const arPU = id => AR_POWERUPS[id] || {emoji: "❔", name: "Retired", when: "play", retired: true, text: "This power-up is gone."};
 function arSave() { try { localStorage.setItem(AR_KEY, JSON.stringify(ar)); } catch { /* no storage: the run lives in memory */ } }
 function arLoad() { try { return arMigrate(JSON.parse(localStorage.getItem(AR_KEY) || "null")); } catch { return null; } }
 // runs saved before the floors were shuffled and power-ups went into the hand
@@ -116,7 +130,21 @@ function arMigrate(r) {
     d.treasures ??= (d.floorTreasure || []).filter(Boolean).length;
     d.segEvent ??= -1;
     if (d.event?.type === "treasure" && !d.event.draft) d.event = arTreasureEvent();
+    d.picks.forEach(p => {
+      if (p.line?.hints) {                         // separate hint lines: one list now
+        p.line.lines = [...p.line.lines, ...p.line.hints].slice(0, AR_MAX_LINES);
+        p.line.count = Math.max(1, p.line.lines.length);
+        delete p.line.hints;
+      }
+      if (p.line && p.line.max === undefined) {    // one number for all the lines: now the first ones and the most
+        p.line.max = Math.max(1, Math.min(AR_MAX_LINES, p.line.lines?.length || p.line.count || arTier(p.tier).max));
+        p.line.count = Math.min(arTier(p.tier).start, p.line.max);
+      }
+    });
+    ["items", "hand"].forEach(k => { if (Array.isArray(d[k])) d[k] = d[k].filter(id => typeof id !== "string" || AR_POWERUPS[id]); });
   });
+  if (r?.play?.items) Object.keys(r.play.items).forEach(g => { r.play.items[g] = r.play.items[g].filter(id => AR_POWERUPS[id]); });
+  if (r?.play?.cur && (r.play.cur.step === undefined || r.play.cur.max === undefined)) r.play.cur = null;   // an old-rules turn starts over
   return r;
 }
 function arHof() { try { return JSON.parse(localStorage.getItem(AR_HOF) || "[]"); } catch { return []; } }
@@ -195,7 +223,7 @@ function arSetupHTML() {
         pick by pick you’re offered a themed pack of 3 to 5 songs and keep one. Four floors, from 🌱 Easy to 👹 Impossible,
         tuned to how well the <i>guesser</i> knows each song, come in a hidden random order. Start with a blessing,
         collect power-ups on the way. With every song you also choose the lyric line they’ll get.
-        At the end you get a list to write on paper, or you play it on this screen: every extra line costs a star.</p>
+        At the end you get a list to write on paper, or you play it on this screen: every extra line lowers the points.</p>
       <p class="muted">Only songs with English lyrics, no instrumentals, and every year of your history is as likely as
         last month. Full rules: <button type="button" class="linkish" data-ar="rules">📜 Rules</button></p>
     </div>
@@ -219,7 +247,18 @@ function arSetupHTML() {
     </form>
     ${hof.length ? `<details class="ar-hof"><summary>🏆 Hall of fame (${hof.length})</summary><ol>${hof.slice(0, 15).map(h =>
       `<li><b>${esc(h.date)}</b> · ${h.scores.map(s => `${esc(s.name)} ${s.points}`).join(" – ")}${h.mvp ? ` · MVP: ${esc(h.mvp)}` : ""}</li>`).join("")}</ol></details>` : ""}
+    ${arPastHTML()}
     <div id="ar-blocked"></div>`;
+}
+
+function arPastHTML() {
+  const past = Object.entries(arPastLoad()).map(([who, runs]) => [who, new Set(runs.flatMap(r => r.drafted || [])).size, runs.length])
+    .filter(([, n]) => n);
+  if (!past.length) return "";
+  return `<details class="ar-blocklist"><summary>🔁 Left out from earlier runs: ${past.map(([who, n]) => `${plural(n, "song")} for ${esc(who)}`).join(", ")}</summary>
+    <p class="muted">Songs drafted for someone in an earlier run aren’t drafted for them again, so runs don’t repeat; songs only
+      offered in their last three runs come up less. When a floor runs out of fresh songs, old ones come back.</p>
+    <div class="g-actions"><button type="button" class="ghost" data-ar="forget-past">Forget earlier runs</button></div></details>`;
 }
 
 function arRunStatus(r) {
@@ -254,20 +293,49 @@ function arCurrentTier(dr) {
 }
 const arIsBossPick = dr => !dr.pending.length && dr.order.length === 1;   // the very last pick
 
-function arAvailable(dr, pool, tier) {
+// ---------------------------------------------------------- past runs --
+// Variety between runs: the songs drafted for a guesser in earlier runs aren't offered to them again, and songs
+// that were offered (but not taken) in their last three runs come up less. Kept per guesser in this browser;
+// when a floor runs out of fresh songs, old ones come back rather than leaving a pack empty.
+function arPastLoad() { try { return JSON.parse(localStorage.getItem(AR_PAST) || "{}") || {}; } catch { return {}; } }
+function arPastSave(p) { try { localStorage.setItem(AR_PAST, JSON.stringify(p)); } catch { /* no storage */ } }
+const arPastCache = new Map();
+function arPastSets(dr) {
+  const who = pname(dr.guesser);
+  if (!arPastCache.has(who)) {
+    const runs = arPastLoad()[who] || [];
+    arPastCache.set(who, {drafted: new Set(runs.flatMap(r => r.drafted || [])),
+                          offered: new Set(runs.slice(-3).flatMap(r => r.offered || []))});
+  }
+  return arPastCache.get(who);
+}
+// a finished deck goes into the guesser's past (once)
+function arPastRecord(dr) {
+  if (dr.pastSaved) return;
+  const past = arPastLoad(), who = pname(dr.guesser);
+  const picks = dr.picks.filter(p => !p.skipped).map(p => p.k);
+  past[who] = [...(past[who] || []), {at: Date.now(), drafted: picks,
+               offered: Object.keys(dr.offered || {}).filter(k => !picks.includes(k))}].slice(-40);
+  arPastSave(past);
+  arPastCache.clear();
+  dr.pastSaved = true;
+}
+
+function arAvailable(dr, pool, tier, allowPast = false) {
   const taken = new Set(dr.picks.map(p => p.k));
+  const past = allowPast || dr.pastSaved ? null : arPastSets(dr).drafted;
   const perArtist = new Map();
   dr.picks.forEach(p => perArtist.set(p.a, (perArtist.get(p.a) || 0) + 1));
   return i => {
     const s = pool.songs[i];
     return s && s.tier === tier && !s.blocked && !taken.has(s.k) && (dr.offered[s.k] || 0) < 2
-      && (perArtist.get(s.a) || 0) < AR_ARTIST_CAP;
+      && (perArtist.get(s.a) || 0) < AR_ARTIST_CAP && !past?.has(s.k);
   };
 }
 
 // which packs can be offered for this floor right now: [{family, rar, weight, variants: [{cat, songs}]}]
-function arOptions(dr, pool, tier, minSize = 3) {
-  const ok = arAvailable(dr, pool, tier);
+function arOptions(dr, pool, tier, minSize = 3, allowPast = false) {
+  const ok = arAvailable(dr, pool, tier, allowPast);
   return pool.families.map(f => {
     const variants = f.variants.map(c => ({cat: c, songs: c.songs.filter(ok)})).filter(v => v.songs.length >= minSize);
     return {...f, variants};
@@ -300,7 +368,8 @@ function arPickVariant(f, pool) {
 
 // era-balanced: pick a year first (every year equally likely), then a song from that year. The years are
 // the guesser's: the year they played the song most. On the easier floors, songs the drafter knows less count less.
-function arPickSongs(pool, v, size) {
+function arPickSongs(pool, v, size, dr) {
+  const seen = dr ? arPastSets(dr).offered : new Set();   // offered in the last runs: less likely
   const rank = new Map(v.cat.songs.map((i, n) => [i, n]));
   const left = v.songs.slice(), out = [], artists = new Set();
   const sameArtist = v.cat.same_artist;
@@ -314,7 +383,7 @@ function arPickSongs(pool, v, size) {
     const era = arWeighted([...eras.keys()], y => eras.get(y));
     const inEra = usable.filter(i => pool.songs[i].era === era);
     const i = arWeighted(inEra, j => (1 / (1 + (rank.get(j) || 0) / 15)) * (pool.songs[j].recent ? 0.25 : 1)
-      * (pool.songs[j].rar >= 1 ? 1.3 : 1) * heard(j));
+      * (pool.songs[j].rar >= 1 ? 1.3 : 1) * heard(j) * (seen.has(pool.songs[j].k) ? 0.35 : 1));
     out.push(i);
     artists.add(pool.songs[i].a);
     left.splice(left.indexOf(i), 1);
@@ -324,7 +393,7 @@ function arPickSongs(pool, v, size) {
 
 function arMakePack(dr, pool, tier, f, v, opts = {}) {
   const size = f.family === "wildcard" ? 5 : AR_PACK_SIZE[f.rar];
-  const songs = arPickSongs(pool, v, size);
+  const songs = arPickSongs(pool, v, size, dr);
   songs.forEach(i => { const k = pool.songs[i].k; dr.offered[k] = (dr.offered[k] || 0) + 1; });
   dr.recent = [f.family, ...dr.recent].slice(0, 3);
   let scouted = !!opts.scouted;
@@ -352,6 +421,8 @@ function arBuildPack(dr, pool, tier, opts = {}) {
     fams = strong.length ? strong : better.length ? better : fams;
   }
   if (!fams.length) fams = arOptions(dr, pool, tier, 1);
+  if (!fams.length) fams = arOptions(dr, pool, tier, 3, true);   // out of fresh songs: earlier runs' come back
+  if (!fams.length) fams = arOptions(dr, pool, tier, 1, true);
   if (!fams.length) return null;
   // themes made mostly of songs the guesser plays lately, or that the drafter knows less, come up less
   const f = arWeighted(fams, x => {
@@ -362,7 +433,8 @@ function arBuildPack(dr, pool, tier, opts = {}) {
 }
 
 function arPackFrom(dr, pool, tier, family, year, scouted = false) {
-  const fams = arOptions(dr, pool, tier);
+  let fams = arOptions(dr, pool, tier);
+  if (!fams.length) fams = arOptions(dr, pool, tier, 3, true);
   const f = fams.find(x => x.family === family) || fams[0];
   if (!f) return null;
   const v = year != null ? (f.variants.find(x => x.cat.year === year) || arPickVariant(f, pool)) : arPickVariant(f, pool);
@@ -374,7 +446,11 @@ function arFillPack(dr, pool, pk, size) {
   const ok = arAvailable(dr, pool, pk.tier), c = pool.cat.get(pk.cat);
   const have = new Set(pk.songs), want = Math.max(0, size - pk.songs.length);
   const extra = (c ? c.songs : []).filter(j => ok(j) && !have.has(pool.songs[j].k));
-  const fill = extra.length >= want ? extra : pool.songs.map((_, j) => j).filter(j => ok(j) && !have.has(pool.songs[j].k));
+  let fill = extra.length >= want ? extra : pool.songs.map((_, j) => j).filter(j => ok(j) && !have.has(pool.songs[j].k));
+  if (fill.length < want) {                         // out of fresh songs: earlier runs' come back
+    const old = arAvailable(dr, pool, pk.tier, true);
+    fill = pool.songs.map((_, j) => j).filter(j => old(j) && !have.has(pool.songs[j].k));
+  }
   shuffle(fill).slice(0, want).forEach(j => {
     pk.songs.push(pool.songs[j].k);
     dr.offered[pool.songs[j].k] = (dr.offered[pool.songs[j].k] || 0) + 1;
@@ -412,7 +488,7 @@ function arNext(dr) {
     dr.event = arTreasureEvent();
     return;
   }
-  if (tier === null) { dr.done = true; arMulliganMode = false; return; }
+  if (tier === null) { dr.done = true; arMulliganMode = false; arPastRecord(dr); return; }
   dr.pack = arBuildPack(dr, pool, tier);
   if (!dr.pack && !dr.event) {                     // nothing left for this floor: skip its remaining picks
     toast(`No more songs for the ${arTier(tier).name} floor: moving on.`);
@@ -440,7 +516,7 @@ function arTakeSong(dr, key, how = {}) {
   if (pended) dr.pending.shift();
   else if (dr.order.includes(tier)) dr.order.splice(dr.order.indexOf(tier), 1);
   // next: the drafter chooses the lines the guesser gets (arLyricHTML); the draft goes on after that
-  dr.lyric = {k: p.k, tier, start: null, count: arTier(tier).start, pended};
+  dr.lyric = {k: p.k, tier, start: null, count: arTier(tier).start, max: arTier(tier).max, pended};
   return p;
 }
 
@@ -742,7 +818,8 @@ function arDoneHTML(dr) {
 // after every pick: the drafter chooses the lines the guesser gets, following the floor's rule
 function arLyricHTML(dr) {
   const lp = dr.lyric, p = dr.picks.find(x => x.k === lp.k), L = arLyrics[lp.k], r = arRar(p.rar), t = arTier(p.tier);
-  const lines = L?.lines || [], sel = lp.start, n = lp.count;
+  lp.max ??= Math.max(lp.count, arTier(lp.tier).max);
+  const lines = L?.lines || [], sel = lp.start, n = lp.count, m = lp.max;
   const msg = !L ? `<p class="muted">Loading the lyrics…</p>`
     : L.failed ? `<p class="ar-bad">Couldn’t load the lyrics. Keep the song and write a line from memory, or pick another one.</p>`
     : !lines.length ? `<p class="ar-bad">No lyrics found for this one. Keep it and write a line from memory, or pick another song.</p>` : "";
@@ -752,34 +829,52 @@ function arLyricHTML(dr) {
       <p class="muted">${esc(p.a)}${p.y ? ` · ${p.y}` : ""}</p>
       <p><span class="ar-pill rar-${r.id}">${r.name}</span>${p.boss ? ` <span class="muted">👑 boss song</span>` : ""}</p>
       ${p.story ? `<p class="ar-card-story">${esc(p.story)}</p>` : ""}</div>
-      <p class="ar-floor-reveal tier-${t.id}" title="${t.points} point${t.points > 1 ? "s" : ""} per star"><span>${t.emoji}</span>${t.name}</p></div>
-    <div class="ar-present-help"><p><b>It’s ${t.id === "easy" || t.id === "impossible" ? "an" : "a"} ${t.name} song. ✍️ Choose the lyric ${arName(dr.guesser)} gets.</b> Tap the first line. ${esc(arLineRule(p.tier))}</p>
+      <p class="ar-floor-reveal tier-${t.id}" title="Up to ${t.points * 3} points"><span>${t.emoji}</span>${t.name}</p></div>
+    <div class="ar-present-help"><p><b>It’s ${t.id === "easy" || t.id === "impossible" ? "an" : "a"} ${t.name} song. ✍️ Choose the lyric ${arName(dr.guesser)} gets.</b>
+      Tap the first line, then set how many lines ${arName(dr.guesser)} sees at first, and how many in all: every extra
+      line is worth fewer points. Fewer in all when the song gives itself away quickly. ${esc(arLineRule(p.tier))}</p>
       <div class="g-actions"><button type="button" class="ghost" data-ar="lyric-random" ${lines.length ? "" : "disabled"}>🎲 Random line</button>
-        <span class="ar-count">Give <button type="button" class="ghost" data-ar="lyric-count-" ${n > 1 ? "" : "disabled"}>−</button>
-        <b>${n}</b> line${n > 1 ? "s" : ""} <button type="button" class="ghost" data-ar="lyric-count+" ${n < 4 ? "" : "disabled"}>+</button></span></div>
+        ${arCountHTML(n, m, lines.length, "lyric")}</div>
+      <p class="ar-ladder-note">Worth ${arLadderText(p.tier, n, m, p.boss)} points${m > n ? ": less with every extra line" : ""}${r.bonus ? ` · +${r.bonus} rarity bonus` : ""}</p>
       ${warn}</div>
     ${msg || `<ol class="ar-lyric-pick">${lines.map((l, i) =>
-      `<li class="${sel !== null && i >= sel && i < sel + n ? "sel" : ""}"><button type="button" data-ar="lyric-line" data-i="${i}">${esc(l)}</button></li>`).join("")}</ol>`}
-    <div class="g-actions ar-sticky"><button type="button" data-ar="lyric-keep" ${!L || (lines.length && sel === null) ? "disabled" : ""}>✍️ ${lines.length ? `Keep ${n > 1 ? "these lines" : "this line"}` : "Keep the song"}</button>
+      `<li class="${arLineClass(sel, n, m, i)}"><button type="button" data-ar="lyric-line" data-i="${i}">${esc(l)}</button></li>`).join("")}</ol>`}
+    <div class="g-actions ar-sticky"><button type="button" data-ar="lyric-keep" ${!L || (lines.length && sel === null) ? "disabled" : ""}>✍️ ${lines.length ? `Keep ${m > 1 ? "these lines" : "this line"}` : "Keep the song"}</button>
       <button type="button" class="ghost" data-ar="lyric-undo">↩ Pick another song</button></div></div>`;
+}
+
+// the two line steppers, in the draft and before showing a song: lines at first, and in all
+function arCountHTML(n, m, have, act) {
+  const top = Math.min(AR_MAX_LINES, have || AR_MAX_LINES);
+  return `<span class="ar-count">At first <button type="button" class="ghost" data-ar="${act}-count-" ${n > 1 ? "" : "disabled"}>−</button>
+    <b>${n}</b> <button type="button" class="ghost" data-ar="${act}-count+" ${n < Math.min(AR_MAX_START, top) ? "" : "disabled"}>+</button></span>
+    <span class="ar-count">In all <button type="button" class="ghost" data-ar="${act}-max-" ${m > n ? "" : "disabled"}>−</button>
+    <b>${m}</b> <button type="button" class="ghost" data-ar="${act}-max+" ${m < top ? "" : "disabled"}>+</button></span>`;
+}
+// lyric list: the lines shown at first, and the extra ones (lighter)
+const arLineClass = (sel, n, m, i) => sel === null || i < sel || i >= sel + m ? "" : i < sel + n ? "sel" : "sel more";
+// change the line counts: the first lines never outnumber all of them
+function arCountStep(o, what, d, lines) {
+  if (what === "count") { o.count = Math.max(1, Math.min(AR_MAX_START, o.count + d)); o.max = Math.max(o.max, o.count); }
+  else o.max = Math.max(o.count, Math.min(AR_MAX_LINES, o.max + d));
+  arFitLyric(o, lines);
 }
 
 // near the end of the song, the selection moves up so that all its lines fit
 function arFitLyric(lp, lines) {
   if (!lines.length) return;
-  lp.count = Math.max(1, Math.min(lp.count, lines.length));
-  if (lp.start !== null) lp.start = Math.max(0, Math.min(lp.start, lines.length - lp.count));
+  lp.max = Math.max(1, Math.min(lp.max ?? lp.count, lines.length));
+  lp.count = Math.max(1, Math.min(lp.count, lp.max));
+  if (lp.start !== null) lp.start = Math.max(0, Math.min(lp.start, lines.length - lp.max));
 }
 
-// the chosen lines, plus up to three more for hints: the next ones, or the ones before at the end of the song
+// the chosen lines: the guesser gets them one at a time, and never more than these
 function arKeepLyric(dr) {
   const lp = dr.lyric, p = dr.picks.find(x => x.k === lp.k), lines = arLyrics[lp.k]?.lines || [];
   if (lines.length) {
-    const s = Math.min(lp.start ?? 0, lines.length - 1), n = Math.min(lp.count, lines.length - s);
-    const after = lines.slice(s + n, s + n + 3);
-    const before = lines.slice(Math.max(0, s - (3 - after.length)), s).reverse();
-    p.line = {start: s, count: n, lines: lines.slice(s, s + n), hints: [...after, ...before]};
-  } else p.line = {start: null, count: 0, lines: [], hints: []};
+    const s = Math.min(lp.start ?? 0, lines.length - 1), m = Math.min(lp.max, lines.length - s);
+    p.line = {start: s, count: Math.min(lp.count, m), max: m, lines: lines.slice(s, s + m)};
+  } else p.line = {start: null, count: lp.count, max: lp.max, lines: []};
   dr.lyric = null;
   arFx.justPicked = p.k;
   arAfterPick(dr, lp.tier, lp.pended);
@@ -797,24 +892,32 @@ function arUndoLyric(dr) {
 }
 
 // ------------------------------------------------------- lyric sheets --
-// one deck as a list to copy onto paper: the lines, the hints, and the answer with what it's worth
+// how the game goes, in one sentence for the sheets
+const arSheetRule = (dr, plain) => {
+  const d = plain ? pname(dr.drafter) : arName(dr.drafter), g = plain ? pname(dr.guesser) : arName(dr.guesser);
+  return `Read the first lines, then one more at a time: the song is worth the points in front of the last line read.
+    ${g} has ${AR_TRIES} guesses per song: the third wrong one loses it. ${d} can hum the song at any time (−${AR_HUM_COST}):
+    after that no more lines and no more wrong guesses, ${g} names it or gives up.`;
+};
+
+// one deck as a list to copy onto paper: the lines with what the song is worth on each, and the answer
 function arSheetHTML(di) {
   const dr = ar.drafts[di];
   const items = arGuessItems(dr.guesser);
   let n = 0;
   return `<div class="ar-sheet"><h3>📝 ${arName(dr.drafter)}’s lyrics for ${arName(dr.guesser)}</h3>
-    <p class="muted ar-sheet-rule">Each hint is the next line. All lines out and still stuck? ${arName(dr.drafter)} hums it: 🎵 −1 pt if ${arName(dr.guesser)} gets it then.</p>
+    <p class="muted ar-sheet-rule">${arSheetRule(dr)}</p>
     ${AR_TIERS.map((t, ti) => {
       const picks = dr.picks.filter(p => p.tier === ti && !p.skipped);
       if (!picks.length) return "";
-      return `<h4>${t.emoji} ${t.name} <span class="muted">· ${t.points} pt${t.points > 1 ? "s" : ""} per ★</span></h4>
+      return `<h4>${t.emoji} ${t.name} <span class="muted">· up to ${t.points * 3} points</span></h4>
         <ol class="ar-sheet-list" start="${n + 1}">${picks.map(p => {
           n++;
-          const r = arRar(p.rar), L = p.line;
+          const r = arRar(p.rar), L = p.line, st = L?.count || t.start, mx = L?.max || t.max, ladder = arLadder(ti, st, mx, p.boss);
           return `<li class="rar-${r.id}">
-            ${L?.lines?.length ? `<div class="ar-sheet-lyric">${L.lines.map(l => `<p>${esc(l)}</p>`).join("")}</div>`
-              : `<p class="ar-sheet-lyric muted">(no lyrics: write a line from memory)</p>`}
-            ${L?.hints?.length ? `<p class="ar-sheet-hints"><b>Hints</b> ${L.hints.map(esc).join(" / ")}</p>` : ""}
+            ${L?.lines?.length ? `<div class="ar-sheet-lyric">${L.lines.map((l, i) =>
+              `<p><span class="ar-sheet-pts">${i === 0 ? ladder[0] : i >= st ? ladder[i - st + 1] : ""}</span> ${esc(l)}</p>`).join("")}</div>`
+              : `<p class="ar-sheet-lyric muted">(no lyrics: say ${st} line${st > 1 ? "s" : ""} from memory, up to ${mx} in all, worth ${ladder.join(" → ")})</p>`}
             <p class="ar-sheet-answer">→ <b>${esc(p.t)}</b> · ${esc(p.a)}${p.y ? ` · ${p.y}` : ""}
               <span class="ar-pill rar-${r.id}">${r.name}${r.bonus ? ` +${r.bonus}` : ""}</span>${p.boss ? ` <span class="ar-pill">👑 ×2</span>` : ""}
               ${p.bad ? `<small class="ar-bad">⚠️ ${esc(p.bad)}${ar.phase === "draft" ? ` <button type="button" class="linkish" data-ar="swap-free" data-k="${esc(p.k)}">swap it (free)</button>` : ""}</small>` : ""}</p>
@@ -829,16 +932,17 @@ function arSheetHTML(di) {
 
 function arSheetText(di) {
   const dr = ar.drafts[di], out = [`${pname(dr.drafter)}’s lyrics for ${pname(dr.guesser)} (Lyrics Arena, ${new Date().toLocaleDateString()})`];
-  out.push(`Each hint is the next line. All lines out and still stuck? ${pname(dr.drafter)} hums it: −1 pt if ${pname(dr.guesser)} gets it then.`);
+  out.push(arSheetRule(dr, true).replace(/\s+/g, " "));
   let n = 0;
   AR_TIERS.forEach((t, ti) => {
     const picks = dr.picks.filter(p => p.tier === ti && !p.skipped);
     if (!picks.length) return;
-    out.push("", `${t.emoji} ${t.name.toUpperCase()} (${t.points} pt${t.points > 1 ? "s" : ""} per star)`);
+    out.push("", `${t.emoji} ${t.name.toUpperCase()} (up to ${t.points * 3} points)`);
     picks.forEach(p => {
-      const r = arRar(p.rar), L = p.line;
-      out.push(`${++n}. ${L?.lines?.length ? L.lines.map(l => `“${l}”`).join(" / ") : "(write a line from memory)"}`);
-      if (L?.hints?.length) out.push(`   Hints: ${L.hints.join(" / ")}`);
+      const r = arRar(p.rar), L = p.line, st = L?.count || t.start, mx = L?.max || t.max, ladder = arLadder(ti, st, mx, p.boss);
+      out.push(`${++n}.`);
+      if (L?.lines?.length) L.lines.forEach((l, i) => out.push(`   ${i === 0 ? `[${ladder[0]}]` : i >= st ? `[${ladder[i - st + 1]}]` : "    "} “${l}”`));
+      else out.push(`   (say ${st} line${st > 1 ? "s" : ""} from memory, up to ${mx} in all, worth ${ladder.join(" → ")})`);
       out.push(`   Answer: ${p.t} – ${p.a}${p.y ? ` (${p.y})` : ""} · ${r.name}${r.bonus ? ` +${r.bonus}` : ""}${p.boss ? " · boss ×2" : ""}`);
     });
   });
@@ -867,7 +971,8 @@ function arPrintSheet(di) {
   w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>
     body{font:15px/1.4 system-ui,sans-serif;margin:24px;color:#000;background:#fff}h3{margin:0 0 8px}h4{margin:18px 0 6px}
     ol{padding-left:28px}li{margin:0 0 12px;break-inside:avoid}.ar-sheet-lyric p{margin:0;font-weight:700;font-size:17px}
-    .ar-sheet-hints,.ar-sheet-answer{margin:2px 0;font-size:13px;color:#444}.muted{color:#666}.ar-pill{border:1px solid #999;border-radius:9px;padding:0 6px;font-size:11px}
+    .ar-sheet-pts{display:inline-block;min-width:22px;font-size:12px;color:#555;font-weight:400}
+    .ar-sheet-answer{margin:2px 0;font-size:13px;color:#444}.muted{color:#666}.ar-pill{border:1px solid #999;border-radius:9px;padding:0 6px;font-size:11px}
     .ar-bad{color:#a00}.ar-sheet-pu{list-style:none;padding:0}</style></head><body>${body}</body></html>`);
   w.document.close();
   w.focus();
@@ -885,12 +990,12 @@ let arSheetOpen = null;
 function arSheetsHTML() {
   const open = arSheetOpen, one = ar.drafts.length === 1;
   return `<div class="ar-event ar-done"><p class="ar-event-title">📝 ${one ? "The deck is" : "Both decks are"} ready</p>
-    <p>Write the lyrics on paper and play anywhere: the drafter reads (or sings) the lines, each hint is one more line, and the
-      answer is right under them. Each drafter opens their own sheet while the guesser looks away.</p>
+    <p>Write the lyrics on paper and play anywhere: the drafter reads (or sings) the lines one at a time, each worth the points
+      in front of it, and the answer is right under them. Each drafter opens their own sheet while the guesser looks away.</p>
     <div class="g-actions">${ar.drafts.map((d, di) => `<button type="button" class="${open === di ? "" : "ghost"}" data-ar="sheet-open" data-di="${di}">
       ${open === di ? "🙈 Hide" : "📝 Show"} ${arName(d.drafter)}’s sheet (for ${arName(d.guesser)})</button>`).join("")}</div></div>
     ${open !== null && ar.drafts[open] ? `<p class="ar-pending">🤫 ${arName(ar.drafts[open].guesser)}, look away.</p>${arSheetHTML(open)}` : ""}
-    <div class="ar-sheets-end"><p class="muted">Or play it here instead: the screen shows your lines, counts hints and stars and keeps the score.</p>
+    <div class="ar-sheets-end"><p class="muted">Or play it here instead: the screen shows your lines, counts the points and guesses and keeps the score.</p>
       <div class="g-actions"><button type="button" class="ghost" data-ar="start-play">▶ Play on this screen</button>
         <button type="button" class="ghost" data-ar="end-run">🏟️ New run</button></div></div>`;
 }
@@ -924,11 +1029,14 @@ function arStartPlay() {
 
 function arPickOf(turn) { return ar.drafts[turn.di].picks.find(p => p.k === turn.k); }
 
-// a turn starts with the lines the drafter chose (they can still change them before showing)
+// a turn starts with the lines the drafter chose (they can still change them before showing).
+// count: lines shown at first; max: lines in all; lines: lines on screen now;
+// step: how far down the points ladder the song is (an extra line, or a power-up instead of one)
 function arFreshTurn(turn) {
-  const pick = arPickOf(turn);
-  return {stage: "cover", start: null, count: pick?.line?.count || arTier(turn.tier).start, shown: 0, hints: 0, wrong: 0,
-          shield: false, double: false, hummed: false, shown_info: {}, outcome: null, sing: null, used: []};
+  const pick = arPickOf(turn), t = arTier(turn.tier);
+  const count = pick?.line?.count || t.start, max = Math.max(count, pick?.line?.max || t.max);
+  return {stage: "cover", start: null, count, max, lines: count, step: 0, wrong: 0,
+          shield: false, double: false, hummed: false, warm: false, shown_info: {}, outcome: null, sing: null, used: []};
 }
 function arChosenStart(pick, lines) {
   const want = pick.line?.lines?.[0];
@@ -987,41 +1095,51 @@ function arRandomLine(lines, tier, title) {
   return Math.min(arRand(choice), Math.max(0, lines.length - 1));
 }
 
-function arPenalty(c) { return c.hints + c.wrong; }
-// the lines on screen: the excerpt plus one line per hint, going on down; at the end of the song, back up
+// the lines on screen: from the chosen start, one more with every "Next line"
 function arShownRange(c, n) {
   const start = c.start ?? 0;
-  const down = Math.min(n, start + c.shown);
-  const up = Math.max(0, start - Math.max(0, start + c.shown - n));
-  return [up, down];
+  return [start, Math.min(n || start + c.lines, start + c.lines)];
 }
-function arHumReady(c, pick, lines) {
-  if (c.hummed) return false;
-  const [from, to] = arShownRange(c, lines.length);
-  return c.hints >= (pick.line?.hints?.length || AR_HUM_AFTER) || (lines.length > 0 && to - from >= lines.length);
+const arLastStep = c => arSteps(c.count, c.max) - 1;
+const arStepsLeft = c => !c.hummed && c.step < arLastStep(c);                // a power-up can stand in for a line
+const arMoreLines = c => arStepsLeft(c) && c.lines < c.max;                  // another line can come
+const arHumReady = c => !c.hummed && c.outcome === null;                     // the presenter can hum any time, once
+// what the song is worth right now (floor points only; the rarity bonus comes on top)
+function arWorth(c, turn, pick) {
+  const v = arLadder(turn.tier, c.count, c.max, pick.boss)[Math.min(c.step, arLastStep(c))];
+  return c.hummed ? Math.max(0, v - AR_HUM_COST) : v;
 }
-function arStarsNow(c) { const p = arPenalty(c); return p === 0 ? 3 : p <= 2 ? 2 : p < AR_MAX_PENALTY ? 1 : 0; }
+const arFirstTry = c => c.step === 0 && c.wrong === 0 && !c.hummed;
 
 function arScore(turn, c, pick) {
-  const base = arTier(turn.tier).points, bonus = arRar(pick.rar).bonus;
-  const stars = c.outcome === "won" ? arStarsNow(c) : 0;
-  let gain = base * stars;
-  if (pick.boss) gain *= 2;
-  if (c.double) gain = c.outcome === "won" && arPenalty(c) <= 1 ? gain * 2 : 0;
-  const out = {stars, guesser: gain, presenter: 0, bonusTo: null, bonus};
+  const bonus = arRar(pick.rar).bonus, won = c.outcome === "won";
+  let gain = won ? arWorth(c, turn, pick) : 0;
+  if (c.double) gain = won && arFirstTry(c) ? gain * 2 : 0;
+  const out = {step: c.step, guesser: gain, presenter: 0, bonusTo: null, bonus, first: won && arFirstTry(c)};
   if (bonus) {
-    if (c.outcome === "won") { out.guesser += bonus; out.bonusTo = "guesser"; }
+    if (won) { out.guesser += bonus; out.bonusTo = "guesser"; }
     else { out.presenter += bonus; out.bonusTo = "presenter"; }
   }
-  if (c.hummed && c.outcome === "won") { out.guesser = Math.max(0, out.guesser - 1); out.hum = true; }
+  if (c.hummed && won) out.hum = true;
   return out;
 }
 
 function arTurnHeader(turn) {
-  const pl = ar.play, t = arTier(turn.tier);
-  return `<div class="ar-turn-head"><span>${t.emoji} <b>${t.name}</b> · song ${pl.turn + 1} of ${pl.queue.length}</span>
+  const pl = ar.play, t = arTier(turn.tier), last = pl.turn + 1 >= pl.queue.length;
+  return `<div class="ar-turn-head"><span>${t.emoji} <b>${t.name}</b> · song ${pl.turn + 1} of ${pl.queue.length}
+      ${last ? `<b class="ar-flag">🏁 Last song</b>` : ""}</span>
     <span><b>${arName(turn.presenter)}</b> presents · <b>${arName(turn.guesser)}</b> guesses</span>
-    <span class="ar-scores">${Object.entries(pl.scores).map(([p, s]) => `<span style="--c:${color(+p)}">${arName(+p)} <b>${s}</b></span>`).join("")}</span></div>`;
+    <span class="ar-scores">${Object.entries(pl.scores).map(([p, s]) => `<span style="--c:${color(+p)}">${arName(+p)} <b>${s}</b></span>`).join("")}</span>
+    <span class="ar-progress" style="--p:${(pl.turn / Math.max(1, pl.queue.length) * 100).toFixed(1)}%"></span></div>`;
+}
+
+// the points ladder on screen: spent steps crossed out, the current one lit
+function arLadderHTML(turn, pick, c) {
+  const ladder = arLadder(turn.tier, c.count, c.max, pick.boss);
+  return `<div class="ar-ladder" title="What the song is worth: with the first lines, then with each extra line">${ladder.map((v, i) => {
+    const now = i === Math.min(c.step, arLastStep(c));
+    return `<span class="${i < c.step ? "gone" : now ? "now" : ""}">${now && c.hummed ? `<s>${v}</s> ${Math.max(0, v - AR_HUM_COST)}` : v}</span>`;
+  }).join(`<i aria-hidden="true">›</i>`)}</div>`;
 }
 
 function arPlayHTML() {
@@ -1046,12 +1164,13 @@ function arPlayHTML() {
         ${pick.boss ? `<span class="ar-pill">👑 Boss: double points</span>` : ""}</p>${pick.story ? `<p class="ar-card-story">${esc(pick.story)}</p>` : ""}</div></div>
       <div class="ar-present-help"><p><b>${chosen ? "Your lines from the draft are selected." : "Choose where to start."}</b> ${chosen ? "Tap another line to change them." : esc(arLineRule(turn.tier))}</p>
         <div class="g-actions"><button type="button" class="ghost" data-ar="random-line" ${lines.length ? "" : "disabled"}>🎲 Random line</button>
-          <span class="ar-count">Start with <button type="button" class="ghost" data-ar="count-" ${c.count > 1 ? "" : "disabled"}>−</button>
-          <b>${c.count}</b> line${c.count > 1 ? "s" : ""} <button type="button" class="ghost" data-ar="count+" ${c.count < 4 ? "" : "disabled"}>+</button></span></div>
+          ${arCountHTML(c.count, c.max, lines.length, "play")}</div>
+        <p class="ar-ladder-note">${arName(turn.guesser)} sees ${plural(c.count, "line")} first${c.max > c.count ? `, then up to ${c.max - c.count} more one at a time` : ""}:
+          worth ${arLadderText(turn.tier, c.count, c.max, pick.boss)} points${r.bonus ? ` (+${r.bonus} rarity bonus)` : ""}.</p>
         ${warn}</div>
       ${!L ? `<p class="muted">Loading the lyrics…</p>` : lines.length ? `<ol class="ar-lyric-pick">${lines.map((l, i) =>
-        `<li class="${sel !== null && i >= sel && i < sel + c.count ? "sel" : ""}"><button type="button" data-ar="line" data-i="${i}">${esc(l)}</button></li>`).join("")}</ol>`
-        : `<p class="ar-bad">No lyrics found for this one. Present it from memory: read or sing a line yourself, and use “Next line” for every extra line you give.</p>`}
+        `<li class="${arLineClass(sel, c.count, c.max, i)}"><button type="button" data-ar="line" data-i="${i}">${esc(l)}</button></li>`).join("")}</ol>`
+        : `<p class="ar-bad">No lyrics found for this one. Present it from memory: say ${plural(c.count, "line")} first, then tap “Next line” for every extra one you give (${c.max} in all).</p>`}
       <div class="g-actions ar-sticky"><button type="button" data-ar="show" ${lines.length && sel === null ? "disabled" : ""}>👀 Show ${arName(turn.guesser)}</button>
         ${warn ? `<button type="button" class="ghost" data-ar="skip-song">Skip this song</button>` : ""}</div></div>`;
   }
@@ -1059,54 +1178,67 @@ function arPlayHTML() {
     const lines = L?.lines || [];
     const [from, to] = arShownRange(c, lines.length);
     const shown = lines.slice(from, to);
-    const stars = arStarsNow(c), base = arTier(turn.tier).points;
-    const stake = Math.max(0, base * stars * (pick.boss ? 2 : 1) * (c.double ? 2 : 1) - (c.hummed ? 1 : 0));
-    const humOk = arHumReady(c, pick, lines), humNeed = pick.line?.hints?.length || AR_HUM_AFTER;
+    const worth = arWorth(c, turn, pick) * (c.double ? 2 : 1);
+    const ladder = arLadder(turn.tier, c.count, c.max, pick.boss);
+    const more = arMoreLines(c), left = AR_TRIES - c.wrong;
     const items = pl.items[turn.guesser] || [];
     const info = [];
     if (c.shown_info.artist) info.push(`🎤 ${esc(pick.a)}`);
-    if (c.shown_info.year) info.push(`📅 ${pick.y || (pick.era ? `peak ${pick.era}` : "year unknown")}`);
-    if (c.shown_info.initials) info.push(`🔤 ${esc(arInitials(pick.t))}`);
     if (c.shown_info.album) info.push(`💿 ${esc(pick.al || "album unknown")}`);
+    if (c.shown_info.initials) info.push(`🔤 ${esc(arInitials(pick.t))}`);
     if (c.shown_info.chorus) info.push(`🎶 “${esc(c.shown_info.chorus)}”`);
-    if (c.shown_info.fifty) info.push(`⚖️ ${c.shown_info.fifty.map(t => `<b>${esc(t)}</b>`).join(" or ")}`);
-    const more = lines.length ? to - from < lines.length : true;
+    if (c.shown_info.year) info.push(`📅 ${pick.y || (pick.era ? `peak ${pick.era}` : "year unknown")}`);
+    if (c.shown_info.words) info.push(`🔢 ${plural(arWordCount(pick.t), "word")}`);
+    if (c.shown_info.memory) info.push(`📼 ${arName(turn.guesser)} played it most in ${pick.era || "?"}, ${pick.p?.[1] ?? "?"}× in all`);
+    const lineNote = c.hummed ? `<b class="ar-flag">🎵 Hummed: name it or give up</b>`
+      : !more ? `<b class="ar-flag">🏁 Last line</b>` : `<b>${c.lines}</b> of ${plural(c.max, "line")}`;
+    const tries = c.hummed ? "" : ` · <span class="ar-tries${left === 1 ? " last" : ""}" title="${AR_TRIES} guesses per song: the third wrong one loses it">
+      ${"❤️".repeat(left)}${"🖤".repeat(c.wrong)} ${left === 1 ? "<b>last guess!</b>" : `${left} guesses left`}</span>`;
+    const humTo = Math.max(0, ladder[Math.min(c.step, arLastStep(c))] - AR_HUM_COST);
+    // after the hum: only "got it" or "give up"
+    const actions = c.hummed ? `<button type="button" data-ar="won">✅ Got it · +${worth + (r.bonus || 0)}</button>
+        <button type="button" class="ghost" data-ar="lost">🏳️ Give up</button>`
+      : `<button type="button" data-ar="won">✅ Got it · +${worth + (r.bonus || 0)}</button>
+        <button type="button" class="ghost${left === 1 ? " ar-danger" : ""}" data-ar="wrong">❌ Wrong guess${left === 1 ? " (loses it)" : ""}</button>
+        ${more ? `<button type="button" class="ghost" data-ar="hint">➕ Next line · ${ladder[c.step + 1]}</button>`
+          : `<button type="button" class="ghost" data-ar="skip-end">⏭️ Skip song</button>`}
+        <button type="button" class="ghost" data-ar="hum-hint"
+          title="${esc(pname(turn.presenter))} hums the song: −${AR_HUM_COST} point, and after that no more lines and no more wrong guesses">🎵 Hum it · ${humTo}</button>
+        ${more ? `<button type="button" class="ghost" data-ar="lost">🏳️ Give up</button>` : ""}`;
     return `${head}<div class="ar-guess">
       <div class="ar-guess-meta"><span class="ar-pill rar-${r.id}">${r.name}</span>${pick.boss ? `<span class="ar-pill">👑 Boss</span>` : ""}
         ${c.double ? `<span class="ar-pill">✖️ Double down</span>` : ""}${c.shield ? `<span class="ar-pill">🛡️ Shield up</span>` : ""}
-        ${c.hummed ? `<span class="ar-pill">🎵 Hummed −1</span>` : ""}
-        <span class="ar-stars" title="Each hint or wrong guess costs: 0 → ★★★, 1–2 → ★★, 3–5 → ★, 6 → lost">${arStars(stars)}</span>
-        <span class="muted">${stake} pt${stake === 1 ? "" : "s"} at stake${r.bonus ? ` + ${r.bonus} rarity bonus` : ""}</span></div>
+        ${c.warm ? `<span class="ar-pill">🌡️ Warm or cold</span>` : ""}</div>
+      ${arLadderHTML(turn, pick, c)}
+      <p class="ar-turn-status">${lineNote}${tries}</p>
+      <p class="ar-worth">Worth <b>${worth}</b> point${worth === 1 ? "" : "s"} now${r.bonus ? ` + ${r.bonus} rarity bonus` : ""}${more ? ` · next line: ${ladder[c.step + 1]}` : ""}</p>
       ${lines.length ? `<blockquote class="ar-lyrics">${shown.map(l => `<p>${esc(l)}</p>`).join("")}</blockquote>`
-        : `<p class="ar-lyrics muted">(${arName(turn.presenter)} reads the lyrics aloud)</p>`}
+        : `<p class="ar-lyrics muted">(${arName(turn.presenter)} says ${plural(c.lines, "line")} from memory)</p>`}
       ${info.length ? `<p class="ar-info">${info.join(" · ")}</p>` : ""}
-      <div class="g-actions ar-guess-actions">
-        <button type="button" data-ar="won">✅ Got it</button>
-        <button type="button" class="ghost" data-ar="wrong">❌ Wrong guess</button>
-        <button type="button" class="ghost" data-ar="hint" ${more ? "" : "disabled"}>➕ Next line</button>
-        <button type="button" class="ghost" data-ar="hum-hint" ${humOk ? "" : "disabled"}
-          title="${c.hummed ? "Already hummed" : `${esc(pname(turn.presenter))} hums the song: one point less if it’s guessed then. Once the lines are out (${humNeed} hint${humNeed > 1 ? "s" : ""})`}">🎵 ${c.hummed ? "Hummed" : "Hum it · −1"}</button>
-        <button type="button" class="ghost" data-ar="lost">🏳️ Give up</button></div>
-      <p class="muted ar-penalty">Hints ${c.hints} · wrong guesses ${c.wrong} · the song is lost at ${AR_MAX_PENALTY}</p>
-      ${items.length ? `<div class="ar-hand"><p class="sub-h">${arName(turn.guesser)}’s power-ups <small class="muted">· click to use</small></p>
-        <div class="ar-icons">${items.map((id, n) => `<button type="button" class="ar-icon guess" data-ar="use" data-n="${n}"
+      <div class="g-actions ar-guess-actions">${actions}</div>
+      ${items.length && !c.hummed ? `<div class="ar-hand"><p class="sub-h">${arName(turn.guesser)}’s power-ups <small class="muted">· click to use</small></p>
+        <div class="ar-icons">${items.map((id, n) => `<button type="button" class="ar-icon guess${arPU(id).line ? " costs" : ""}" data-ar="use" data-n="${n}"
           title="${esc(arPU(id).name)}: ${esc(arPU(id).text)}" ${arPlayItemOk(c, id) ? "" : "disabled"}><span class="ar-icon-e">${arPU(id).emoji}</span>
-          <small>${esc(arPU(id).name)}</small></button>`).join("")}</div></div>` : ""}
+          <small>${esc(arPU(id).name)}</small></button>`).join("")}</div>
+        <p class="muted small">Icons with a dot come instead of the next line.</p></div>` : ""}
     </div>`;
   }
+
   // reveal
   const sc = c.score;
   const won = c.outcome === "won";
   const singAsk = won && ar.setup.sing && c.sing === null && L?.lines?.length;
   const fresh = !arCalm() && arFx.revealed !== `${pl.turn}:${turn.k}`;   // animate the reveal once, not on every redraw
-  const stars = [0, 1, 2].map(i => `<span class="ar-star${i < sc.stars ? " on" : ""}" style="--i:${i}">${i < sc.stars ? "★" : "☆"}</span>`).join("");
+  const stars = arLadder(turn.tier, c.count, c.max, pick.boss).map((v, i) =>
+    `<span class="ar-star${won && i === Math.min(c.step, arLastStep(c)) ? " on" : ""}" style="--i:${i}">${v}</span>`).join("");
   return `${head}<div class="ar-reveal rar-${r.id}${fresh ? " fresh" : ""}">
     <div class="ar-present-song rar-${r.id}">${cover(pick.k)}<div><p class="ar-card-title">${esc(pick.t)}</p>
       <p class="muted">${esc(pick.a)}${pick.y ? ` · ${pick.y}` : ""}</p>
       <p><span class="ar-pill rar-${r.id}">${r.name}</span>${pick.cat ? ` <span class="muted">${esc(pick.cat)}</span>` : ""}</p>
       ${pick.story ? `<p class="ar-card-story">${esc(pick.story)}</p>` : ""}</div></div>
-    <p class="ar-result ${won ? "ok" : "bad"}">${won ? `<span class="ar-stars-fx">${stars}</span> ${arName(turn.guesser)} got it: +${sc.guesser}` : `💨 Missed.`}
-      ${!won && sc.presenter ? `${arName(turn.presenter)} steals the rarity bonus: +${sc.presenter}` : ""}${sc.hum ? " · 🎵 −1 for the hum" : ""}${c.sing ? " · 🎤 +1 for singing it" : ""}</p>
+    <p class="ar-result ${won ? "ok" : "bad"}">${won ? `<span class="ar-stars-fx">${stars}</span> ${arName(turn.guesser)} got it
+      ${sc.first ? "straight away" : c.hummed ? "after the hum" : `with ${plural(c.lines, "line")}`}: +${sc.guesser}` : `💨 Missed.`}
+      ${!won && sc.presenter ? `${arName(turn.presenter)} steals the rarity bonus: +${sc.presenter}` : ""}${sc.hum ? ` · 🎵 −${AR_HUM_COST} for the hum` : ""}${c.sing ? " · 🎤 +1 for singing it" : ""}</p>
     ${c.loot ? `<p class="ar-loot-msg">🎁 Legendary loot: ${arName(turn.guesser)} gets ${arPU(c.loot).emoji} ${esc(arPU(c.loot).name)}</p>` : ""}
     ${singAsk ? `<div class="ar-sing"><p>🎤 Now sing it! Did ${arName(turn.guesser)} get the next line right?</p>
       <p class="ar-lyrics small">${esc(arSingLine(c, L.lines))}</p>
@@ -1127,6 +1259,7 @@ function arLineRule(tier) {
           "Hard: any line, but not the chorus and not one with the title in it.",
           "Impossible: any line from the second half that isn’t the chorus or the title."][tier];
 }
+const arWordCount = title => title.replace(/\s*[\(\[].*?[\)\]]/g, "").split(/\s+/).filter(w => /[\p{L}\p{N}]/u.test(w)).length;
 const arInitials = title => title.replace(/\s*[\(\[].*?[\)\]]/g, "").split(/\s+/).filter(Boolean)
   .map(w => w[0].toUpperCase() + "_".repeat(Math.max(0, w.replace(/[^\p{L}\p{N}]/gu, "").length - 1))).join(" ");
 
@@ -1137,24 +1270,27 @@ function arResolve(outcome) {
   c.score = arScore(turn, c, pick);
   pl.scores[turn.guesser] += c.score.guesser;
   pl.scores[turn.presenter] += c.score.presenter;
-  if (outcome === "won" && pick.rar === 3 && c.score.stars === 3) {   // legendary loot
+  if (outcome === "won" && pick.rar === 3 && c.score.first) {   // legendary loot
     c.loot = arRand(AR_PLAY_ITEMS);
     (pl.items[turn.guesser] = pl.items[turn.guesser] || []).push(c.loot);
   }
   pl.results.push({turn: pl.turn, k: pick.k, t: pick.t, a: pick.a, presenter: turn.presenter, guesser: turn.guesser,
-                   tier: turn.tier, rar: pick.rar, outcome, stars: c.score.stars, hints: c.hints, wrong: c.wrong,
+                   tier: turn.tier, rar: pick.rar, outcome, first: c.score.first, line: c.lines, step: c.step, wrong: c.wrong,
                    gain: c.score.guesser, steal: c.score.presenter, boss: pick.boss, hum: !!c.hummed});
   arSave();
   arPlayPreview(pick.k);
 }
 
-// guessing power-ups that only make sense at some moments
+// guessing power-ups that only make sense at some moments; the ones instead of a line need a line left
 function arPlayItemOk(c, id) {
-  if (id === "double") return arPenalty(c) === 0 && !c.double;
-  if (id === "rewind") return arPenalty(c) > 0;
+  if (arPU(id)?.line) return arStepsLeft(c) && !c.shown_info[id];
+  if (id === "double") return arFirstTry(c) && !c.double;
+  if (id === "rewind") return c.wrong > 0 || c.step > 0;
   if (id === "shield") return !c.shield;
-  if (["artist", "year", "initials", "album", "chorus", "fifty"].includes(id)) return !c.shown_info[id];
-  return true;
+  if (id === "warm") return !c.warm;
+  if (arPU(id).retired) return false;
+  if (["year", "words", "memory"].includes(id)) return !c.shown_info[id];
+  return !c.hummed;
 }
 // the line repeated most often: the chorus, more or less
 function arChorusLine(lines) {
@@ -1164,35 +1300,24 @@ function arChorusLine(lines) {
   lines.forEach(l => { if (n.get(arNorm(l)) > most) { most = n.get(arNorm(l)); best = l; } });
   return best;
 }
-// the wrong title for Fifty-fifty: another song in the decks, by the same band when there is one
-function arDecoy(pick) {
-  const all = ar.drafts.flatMap(d => d.picks).filter(p => !p.skipped && p.k !== pick.k && arNorm(p.t) !== arNorm(pick.t));
-  const same = all.filter(p => p.a === pick.a);
-  const d = arRand(same.length ? same : all);
-  return shuffle([pick.t, d ? d.t : "Something else"]);
-}
-
 function arUseItem(n) {
   const pl = ar.play, turn = pl.queue[pl.turn], c = pl.cur, pick = arPickOf(turn);
   const items = pl.items[turn.guesser] || [];
   const id = items[n];
   if (!id || !arPlayItemOk(c, id)) return;
+  if (id === "chorus" && !arChorusLine(arLyrics[pick.k]?.lines || [])) {
+    toast("This song has no repeated line: keep the Chorus for another one.");
+    return;
+  }
   items.splice(n, 1);
   c.used.push(id);
-  if (id === "album") c.shown_info.album = true;
-  if (id === "fifty") c.shown_info.fifty = arDecoy(pick);
-  if (id === "rewind") { if (c.wrong) c.wrong--; else c.hints--; }
-  if (id === "chorus") {
-    const line = arChorusLine(arLyrics[pick.k]?.lines || []);
-    if (line) c.shown_info.chorus = line;
-    else { items.splice(n, 0, id); c.used.pop(); toast("This song has no repeated line: keep the Chorus for another one."); }
-  }
-  if (id === "artist") c.shown_info.artist = true;
-  if (id === "year") c.shown_info.year = true;
-  if (id === "initials") c.shown_info.initials = true;
+  if (arPU(id).line) c.step++;                     // it comes instead of the next line
+  if (id === "chorus") c.shown_info.chorus = arChorusLine(arLyrics[pick.k]?.lines || []);
+  if (["artist", "album", "initials", "year", "words", "memory"].includes(id)) c.shown_info[id] = true;
+  if (id === "rewind") { if (c.wrong) c.wrong--; else c.step--; }
   if (id === "shield") c.shield = true;
+  if (id === "warm") c.warm = true;
   if (id === "double") c.double = true;
-  if (id === "hum") arHum(pick.k);
   if (id === "veto") {
     // swap with a later song of the same presenter and tier; without one, the song just goes
     const later = pl.queue.findIndex((q, i) => i > pl.turn && q.presenter === turn.presenter && q.tier === turn.tier);
@@ -1222,33 +1347,6 @@ function arPlayPreview(k) {
   arSound.audio.src = "/api/preview?audio=1&k=" + enc(k);
   arSound.audio.play().catch(() => { /* no preview for this one */ });
 }
-async function arHum(k) {
-  arStopSound();
-  try {
-    arSound.ctx ??= new (window.AudioContext || window.webkitAudioContext)();
-    if (arSound.ctx.state === "suspended") arSound.ctx.resume();
-    const r = await fetch("/api/preview?audio=1&k=" + enc(k));
-    if (!r.ok) throw new Error("no preview");
-    const buf = await arSound.ctx.decodeAudioData(await r.arrayBuffer());
-    const from = typeof audibleStart === "function" ? audibleStart(buf, 2, 3) : 0;
-    const src = arSound.ctx.createBufferSource(), gain = arSound.ctx.createGain(), t = arSound.ctx.currentTime;
-    src.buffer = buf;
-    src.connect(gain).connect(arSound.ctx.destination);
-    gain.gain.setValueAtTime(0, t);
-    gain.gain.linearRampToValueAtTime(0.9, t + 0.02);
-    gain.gain.setValueAtTime(0.9, t + 2.95);
-    gain.gain.linearRampToValueAtTime(0, t + 3);
-    src.start(t, from, Math.min(3, buf.duration - from));
-    arSound.src = src;
-  } catch {
-    toast("No preview for this song: the hum is on the house, use it on another one.");
-    const pl = ar.play, g = pl.queue[pl.turn].guesser;
-    (pl.items[g] = pl.items[g] || []).push("hum");
-    arSave();
-    arRender();
-  }
-}
-
 // ------------------------------------------------------------- effects --
 // Hearthstone-style reveals: a new pack is dealt face down, each card glowing in its rarity's colour
 // (none for common, blue for rare, purple for epic, orange for legendary). The cards turn over one by
@@ -1494,7 +1592,7 @@ async function arShowcase(pool, key, caption) {
   wrap.remove();
 }
 
-// the song is revealed in the game: the card turns, bursts in its colour, the stars pop
+// the song is revealed in the game: the card turns, bursts in its colour, the points pop
 function arRevealSong(box, pick, c) {
   const won = c.outcome === "won";
   if (arCalm()) { arPlay(won ? "win" : "miss"); return; }
@@ -1549,7 +1647,7 @@ function arResultsHTML() {
   const statLine = pid => {
     const rs = per(pid), got = rs.filter(r => r.outcome === "won");
     if (!rs.length) return "";
-    return `${got.length} of ${rs.length} guessed · ${got.filter(r => r.stars === 3).length} on the first try · ${AR_TIERS.map((t, i) =>
+    return `${got.length} of ${rs.length} guessed · ${got.filter(r => r.first ?? r.stars === 3).length} straight away · ${AR_TIERS.map((t, i) =>
       `${t.emoji} ${got.filter(r => r.tier === i).length}/${rs.filter(r => r.tier === i).length}`).join(" ")}`;
   };
   const best = [...pl.results].sort((a, b) => (b.gain + b.steal) - (a.gain + a.steal)).slice(0, 5);
@@ -1559,7 +1657,7 @@ function arResultsHTML() {
     <div class="ar-final">${rows.map(r => `<div style="--c:${color(r.pid)}"><b>${arName(r.pid)}</b><span class="huge">${r.s}</span>
       <small>${statLine(r.pid)}</small></div>`).join("")}</div>
     ${best.length ? `<p class="sub-h">Biggest moments</p><ol class="ar-moments">${best.map(r =>
-      `<li><b>${esc(r.t)}</b> <span class="muted">· ${esc(r.a)}</span> — ${r.outcome === "won" ? `${arName(r.guesser)} ${arStars(r.stars)}${r.hum ? " 🎵" : ""} +${r.gain}`
+      `<li><b>${esc(r.t)}</b> <span class="muted">· ${esc(r.a)}</span> — ${r.outcome === "won" ? `${arName(r.guesser)} ${r.stars !== undefined ? arStars(r.stars) : r.first ? "straight away" : r.hum ? "after the hum" : plural(r.line, "line")}${r.hum ? " 🎵" : ""} +${r.gain}`
         : `missed${r.steal ? `, ${arName(r.presenter)} stole +${r.steal}` : ""}`}${r.boss ? " 👑" : ""}</li>`).join("")}</ol>` : ""}
     <div class="g-actions"><button type="button" data-ar="new-run">🏟️ New run</button></div></div>`;
 }
@@ -1590,8 +1688,11 @@ function arRulesHTML() {
     see</b>: a pack is always for one floor, and you find out which one when its song is in your deck (or with the 🔭 Spyglass).
     Every pick shows a <b>pack</b>: a theme and 3 to 5 songs. Click one to put it in your deck. The others go away (a song can be offered at most twice per draft).
     Then <b>choose its lyric</b>: the song’s lyrics open with a suggested line that follows the floor’s rule (see the game below).
-    Tap another line, 🎲 for a new suggestion, and − / + for how many lines the guesser gets (Easy and Medium start with two,
-    Hard and Impossible with one), then ✍️ <b>Keep</b>. Changed your mind? ↩ puts the song back into the pack.</p>
+    Tap another line, 🎲 for a new suggestion, then set two numbers: <b>At first</b>, how many lines the guesser sees at the
+    start (1 to ${AR_MAX_START}), and <b>In all</b>, how many they can get at most (up to ${AR_MAX_LINES}); the extra lines
+    come one at a time and each one makes the song worth less. Usually ${AR_TIERS.map(t => `${t.name} ${t.start} of ${t.max}`).join(", ")}.
+    Keep “in all” low when the song gives itself away quickly (a chorus that is just the title, “Away, away, far away…”).
+    Then ✍️ <b>Keep</b>. Changed your mind? ↩ puts the song back into the pack.</p>
   <ul><li><b>🌅 A blessing to start</b>, like Neow’s in Slay the Spire: choose one of three, one of them with a price.
       ${Object.values(AR_BLESSINGS).map(b => `${b.emoji} <b>${esc(b.name)}</b>${b.cost ? ` (${esc(b.cost.toLowerCase())})` : ""}: ${esc(b.text)}`).join(" ")}</li>
     <li><b>Songs you both know.</b> It’s a game for two: every song is one you’ve <i>both</i> played at least 3 times,
@@ -1623,8 +1724,8 @@ function arRulesHTML() {
       cost a refresh. Undo it from the start screen.</li>
     <li><b>Lyrics check</b>: songs whose lyrics haven’t been fetched yet say “lyrics unchecked”. When you pick one, its lyrics
       are fetched; if they turn out not to be in English, or there are none, the lyric step says so and you can pick another song.</li>
-    <li><b>The lyric sheet</b>: when a deck is done, it becomes a list, floor by floor: the lines you chose, up to three more lines
-      as hints, and the answer with its rarity and points. Write it on paper, 📋 copy it or 🖨️ print it. At the end of the draft
+    <li><b>The lyric sheet</b>: when a deck is done, it becomes a list, floor by floor: the lines you chose, each with what the
+      song is worth on it, and the answer with its rarity and bonus. Write it on paper, 📋 copy it or 🖨️ print it. At the end of the draft
       every deck’s sheet is there again (each drafter opens their own), and ▶ <b>Play on this screen</b> is the optional alternative.</li>
     <li><b>Treasure</b> 🎁: after every fifth of the draft (four times) you take one power-up for the draft and one for guessing,
       each from three. With a blessing, that’s about five of each by the end. Sometimes a 🧰 chest turns up too.</li>
@@ -1664,38 +1765,43 @@ function arRulesHTML() {
   <h4>4. Power-ups</h4>
   <p>For the draft (click them in your hand):</p><ul>${pu(AR_DRAFT_ITEMS)}</ul>
   <p>For guessing (in a duel, the drafter keeps them for their own turns as guesser; with one deck they’re the guesser’s).
-    On paper the presenter does what the power-up says: names the artist, reads the chorus, names a wrong title next to
-    the right one…</p><ul>${pu(AR_PLAY_ITEMS)}</ul>
+    The strong ones come <b>instead of the next line</b>: the song drops to the next line’s points and that line never comes
+    (so they can’t be used on the last line). The rest are free. None of them work after the hum. On paper the presenter does what the power-up says: names the
+    artist, reads the chorus, names a wrong title next to the right one…</p><ul>${pu(AR_PLAY_ITEMS)}</ul>
 
   <h4>5. The game</h4>
-  <p><b>On paper</b>: the drafter reads (or sings) the lines from their sheet, each hint is the next line on it, and you count
-    stars and points the same way as below. <b>On screen</b> (optional): songs come floor by floor, Easy first, alternating
-    presenters in a duel, starting with the lines chosen in the draft. Each turn:</p>
-  <ol><li>The guesser looks away. The presenter sees the song and its lyrics, with the lines from the draft selected (tap another to change them). 🎲 gives a random line that
-      follows the floor’s rule: <b>Easy</b> the chorus or the famous line, <b>Medium</b> any line from the first half,
-      <b>Hard</b> any line that isn’t the chorus or the title, <b>Impossible</b> the same from the second half.
-      Easy and Medium start with two lines, Hard and Impossible with one (the presenter can change it).</li>
-    <li>👀 Show: the guesser sees only the lines. They guess out loud; the presenter judges (exact song: right title, right band).</li>
-    <li>➕ <b>Next line</b> reveals one more line. ❌ <b>Wrong guess</b> counts like a hint. Every hint or wrong guess costs:
-      0 → ★★★, 1–2 → ★★, 3–5 → ★, at 6 the song is lost. 🏳️ gives up.</li>
-    <li>🎵 <b>Hum it · −1</b>: once the hint lines are out (the sheet’s, ${AR_HUM_AFTER} on screen) and the guesser is still stuck, the presenter
-      hums the song. It isn’t a hint (the stars stay), but getting it after a hum is worth one point less (never below 0).
-      Once per song. It’s not the 🎵 Hum it power-up, which is free.</li>
+  <p><b>On paper</b>: the drafter reads (or sings) the first lines from their sheet, then one more at a time; the song is worth
+    the points written in front of the last line read. <b>On screen</b> (optional): songs come floor by floor, Easy first,
+    alternating presenters in a duel, with the lines chosen in the draft. Each turn:</p>
+  <ol><li>The guesser looks away. The presenter sees the song and its lyrics, with the lines from the draft selected (tap another
+      line to change them, At first / In all for how many). 🎲 gives a random line that follows the floor’s rule: <b>Easy</b> the chorus
+      or the famous line, <b>Medium</b> any line from the first half, <b>Hard</b> any line that isn’t the chorus or the title,
+      <b>Impossible</b> the same from the second half.</li>
+    <li>👀 Show: the guesser sees the first lines. They guess out loud; the presenter judges (exact song: right title, right band).</li>
+    <li>➕ <b>Next line</b> shows one more line, and the song is worth less: the points go down in even steps from the floor’s
+      top score over the extra lines. Six points, one line at first and three in all: <b>6 → 4 → 2</b>. The ladder on screen
+      shows where you are, and <b>🏁 Last line</b> when no more lines come.</li>
+    <li>❌ <b>Wrong guess</b>: <b>${AR_TRIES} guesses per song</b> (❤️❤️❤️ on screen). A wrong guess costs no points, but the
+      third wrong one loses the song.</li>
+    <li>🎵 <b>Hum it</b>: at any time, once per song, the presenter hums the song: <b>−${AR_HUM_COST} point</b>. After that
+      there are no more lines and no more wrong guesses: the guesser names it (✅) or gives up (🏳️).</li>
+    <li>⏭️ <b>Skip</b> / 🏳️ <b>Give up</b> ends the turn without points; while the hum is still possible, you’re asked first.</li>
     <li>Reveal: the song plays, and with the sing-it bonus on, sing the next line for +1.</li></ol>
 
   <h4>6. Points</h4>
-  <table class="ar-table"><tr><th>Floor</th><th>Points per star</th><th>Max (★★★)</th></tr>
-    ${AR_TIERS.map(t => `<tr><td>${t.emoji} ${t.name}</td><td>${t.points}</td><td>${t.points * 3}</td></tr>`).join("")}</table>
+  <table class="ar-table"><tr><th>Floor</th><th>Top score</th><th>With the usual lines</th></tr>
+    ${AR_TIERS.map((t, i) => `<tr><td>${t.emoji} ${t.name}</td><td>${t.points * 3}</td><td>${arLadderText(i, t.start, t.max)}
+      <small class="muted">(${t.start} of ${t.max} lines)</small></td></tr>`).join("")}</table>
   <ul><li><b>Rarity bonus</b>: Rare +1, Epic +2, Legendary +3. If the guesser gets the song, it’s theirs. If not, the presenter
       steals it: a rare pick is a gamble.</li>
-    <li>👑 <b>Boss song</b>: everything ×2 (not the rarity bonus).</li>
-    <li>✖️ <b>Double down</b>: the floor points ×2 if guessed with at most one hint or wrong guess, otherwise no floor points (the rarity bonus works as usual).</li>
-    <li>🎵 <b>Hummed</b>: −1 if the song is guessed after the hum. 🎤 <b>Sing it</b>: +1. 🎁 <b>Legendary loot</b>: getting a Legendary song ★★★ earns a random power-up.</li>
+    <li>👑 <b>Boss song</b>: the points ×2 (not the rarity bonus).</li>
+    <li>✖️ <b>Double down</b>: the points ×2 if guessed with the first lines, first try, otherwise none (the rarity bonus works as usual).</li>
+    <li>🎵 <b>Hummed</b>: −${AR_HUM_COST}. 🎤 <b>Sing it</b>: +1. 🎁 <b>Legendary loot</b>: getting a Legendary song with the first lines, first try, earns a random power-up.</li>
     <li>In a duel, most points after the last song wins. The result goes into the 🏆 hall of fame.</li></ul>
 
   <h4>7. House rules worth agreeing on</h4>
   <ul><li>What counts as “exact”: is a live version the same song? Is the band name needed?</li>
-    <li>Whether guesses have a time limit, and whether the guesser may say several titles at once (each one counts as a wrong guess).</li></ul>
+    <li>Whether guesses have a time limit, and whether the guesser may say several titles at once (each one uses up a guess).</li></ul>
   </div>`;
 }
 
@@ -1760,6 +1866,7 @@ async function arRender() {
   if (ar.phase === "sheets") { box.innerHTML = arSheetsHTML(); return; }
   if (ar.phase === "play") {
     const pl = ar.play, turn = pl.queue[pl.turn];
+    if (!pl.cur) { pl.cur = arFreshTurn(turn); arSave(); }
     if (pl.cur.stage === "choose") {
       if (!arLyrics[turn.k]) {
         box.innerHTML = arPlayHTML();
@@ -1821,7 +1928,11 @@ async function arBan(dr, key, artist) {
     const have = new Set(pk.songs);
     const want = Math.max(0, (pk.size || 3) - pk.songs.length);
     const extra = (c ? c.songs : []).filter(j => ok(j) && !have.has(pool.songs[j].k));
-    const fill = extra.length >= want ? extra : pool.songs.map((_, j) => j).filter(j => ok(j) && !have.has(pool.songs[j].k));
+    let fill = extra.length >= want ? extra : pool.songs.map((_, j) => j).filter(j => ok(j) && !have.has(pool.songs[j].k));
+    if (fill.length < want) {                         // out of fresh songs: earlier runs' come back
+      const old = arAvailable(dr, pool, pk.tier, true);
+      fill = pool.songs.map((_, j) => j).filter(j => old(j) && !have.has(pool.songs[j].k));
+    }
     shuffle(fill).slice(0, want).forEach(j => {
       pk.songs.push(pool.songs[j].k);
       dr.offered[pool.songs[j].k] = (dr.offered[pool.songs[j].k] || 0) + 1;
@@ -1857,6 +1968,11 @@ document.addEventListener("click", async e => {
     try { localStorage.removeItem(AR_KEY); } catch { /* fine */ }
     ar = null; arRender(); return;
   }
+  if (a === "forget-past") {
+    if (!confirm("Forget the songs of earlier runs? They can then be drafted again.")) return;
+    try { localStorage.removeItem(AR_PAST); } catch { /* fine */ }
+    arPastCache.clear(); arRender(); return;
+  }
   if (a === "new-run") { ar = null; try { localStorage.removeItem(AR_KEY); } catch { /* fine */ } arRender(); return; }
   if (a === "unblock-artist" || a === "unblock-song") {
     await getJSON("/api/arena/block?undo=1&" + (a === "unblock-artist" ? "artist=" : "song=") + enc(b.dataset.v));
@@ -1885,8 +2001,7 @@ document.addEventListener("click", async e => {
     const lp = dr.lyric, lines = lp ? arLyrics[lp.k]?.lines || [] : [], ev = dr.event;
     if (lp && a === "lyric-line") { lp.start = +b.dataset.i; }
     else if (lp && a === "lyric-random") { lp.start = arRandomLine(lines, lp.tier, dr.picks.find(x => x.k === lp.k)?.t || ""); }
-    else if (lp && a === "lyric-count-") { lp.count = Math.max(1, lp.count - 1); }
-    else if (lp && a === "lyric-count+") { lp.count = Math.min(4, lp.count + 1); }
+    else if (lp && /^lyric-(count|max)[-+]$/.test(a)) arCountStep(lp, a.includes("count") ? "count" : "max", a.endsWith("+") ? 1 : -1, lines);
     else if (lp && a === "lyric-keep") { arKeepLyric(dr); }
     else if (lp && (a === "lyric-undo" || (a === "swap-free" && b.dataset.k === lp.k))) { arUndoLyric(dr); }
     else if (lp && a !== "swap-free" && a !== "mulligan") return;   // first the lines
@@ -1978,24 +2093,34 @@ document.addEventListener("click", async e => {
   if (ar?.phase === "play") {
     const pl = ar.play, c = pl.cur, turn = pl.queue[pl.turn];
     if (a === "choose") { c.stage = "choose"; }
-    else if (a === "line") { c.start = +b.dataset.i; }
+    else if (a === "line") { c.start = +b.dataset.i; arFitLyric(c, arLyrics[turn.k]?.lines || []); }
     else if (a === "random-line") { c.start = arRandomLine(arLyrics[turn.k]?.lines || [], turn.tier, arPickOf(turn).t); }
-    else if (a === "count-") { c.count = Math.max(1, c.count - 1); }
-    else if (a === "count+") { c.count = Math.min(4, c.count + 1); }
-    else if (a === "show") { c.stage = "guess"; c.shown = c.count; if (c.start === null) c.start = 0; }
+    else if (/^play-(count|max)[-+]$/.test(a)) arCountStep(c, a.includes("count") ? "count" : "max", a.endsWith("+") ? 1 : -1, arLyrics[turn.k]?.lines || []);
+    else if (a === "show") { c.stage = "guess"; c.lines = c.count; c.step = 0; if (c.start === null) c.start = 0; }
     else if (a === "skip-song") { pl.queue.splice(pl.turn, 1); arNewTurn(); }
     else if (a === "hint") {
-      c.hints++; c.shown++;
-      if (arPenalty(c) >= AR_MAX_PENALTY) arResolve("lost");
+      if (!arMoreLines(c)) return;
+      c.step++; c.lines++;
     } else if (a === "wrong") {
+      if (c.hummed) return;                        // after the hum: name it or give up
       if (c.shield) { c.shield = false; toast("🛡️ The shield took that one."); }
-      else c.wrong++;
-      if (arPenalty(c) >= AR_MAX_PENALTY) arResolve("lost");
+      else {
+        c.wrong++;
+        if (c.warm) { c.warm = false; toast(`🌡️ ${pname(turn.presenter)}: was it the right band? Say “warm” or “cold”.`); }
+        if (c.wrong >= AR_TRIES) { toast(`That was guess ${AR_TRIES} of ${AR_TRIES}: the song is lost.`); arResolve("lost"); }
+      }
     } else if (a === "hum-hint") {
-      if (!arHumReady(c, arPickOf(turn), arLyrics[turn.k]?.lines || [])) return;
-      c.hummed = true; toast(`🎵 ${pname(turn.presenter)}, hum it!`);
+      if (!arHumReady(c)) return;
+      c.hummed = true; toast(`🎵 ${pname(turn.presenter)}, hum it! Now ${pname(turn.guesser)} names it or gives up.`);
     } else if (a === "won") { arResolve("won"); }
-    else if (a === "lost") { arResolve("lost"); }
+    else if (a === "lost" || a === "skip-end") {
+      if (arHumReady(c)) {
+        const pick = arPickOf(turn), v = arWorth({...c, hummed: true}, turn, pick) * (c.double ? 2 : 1), bonus = arRar(pick.rar).bonus;
+        const worth = `${v} point${v === 1 ? "" : "s"}${bonus ? ` + the ${bonus}-point rarity bonus, which ${pname(turn.presenter)} steals if you skip` : ""}`;
+        if (!confirm(`Are you sure you want to skip? ${pname(turn.presenter)} can still hum it: guessing it then is worth ${worth}.`)) return;
+      }
+      arResolve("lost");
+    }
     else if (a === "use") { return arUseItem(+b.dataset.n); }
     else if (a === "sing-yes") { c.sing = true; pl.scores[turn.guesser] += 1; pl.results[pl.results.length - 1].sing = true; }
     else if (a === "sing-no") { c.sing = false; }
