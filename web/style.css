@@ -1541,3 +1541,52 @@ span.ar-icon .ar-icon-e{opacity:.8}
 .wr-mark{display:none;position:absolute;left:0;right:0;bottom:22px;margin:0;text-align:center;font-weight:700;font-size:.8rem;letter-spacing:.14em;
   text-transform:uppercase;opacity:.7;z-index:2}
 .snap .wr-mark{display:block}
+
+/* ranking switch, top 100 and its poster */
+.wr-tools-row{display:flex;align-items:center;gap:6px}
+.wr-row{flex-wrap:wrap;row-gap:6px}
+.wr-rank{display:inline-flex;border:1.5px solid var(--wr-ink);border-radius:999px;overflow:hidden;flex:none}
+.wr-rank button{font:700 .74rem var(--font);color:var(--wr-ink);background:none;border:0;padding:5px 10px;cursor:pointer}
+.wr-rank button+button{border-left:1.5px solid var(--wr-ink)}
+.wr-rank button[aria-pressed="true"]{background:var(--wr-ink);color:var(--wr-bg)}
+.wr-how.q{width:28px;height:28px;padding:0;display:grid;place-items:center;font-size:.85rem;align-self:center}
+.busy .wr-rank{opacity:.5;pointer-events:none}
+.busy .wr-stage{cursor:progress}
+.wr-rank-menu{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:1cqw}
+.wr-rank-menu small{font-weight:700;font-size:.78rem;opacity:.75}
+.wr-sub{margin:0;font-size:max(.75rem,3.2cqw);opacity:.75}
+.wr-100{justify-content:flex-start;padding-bottom:74px;gap:1.6cqw}
+.wr-hundred{list-style:none;margin:0;padding:0 1cqw 34px 0;flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;
+  -webkit-mask-image:linear-gradient(transparent,#000 3%,#000 90%,transparent);mask-image:linear-gradient(transparent,#000 3%,#000 90%,transparent);
+  animation:wr-rise .8s cubic-bezier(.16,.84,.24,1) both;animation-delay:.3s}
+.wr-hundred li.r{display:grid;grid-template-columns:8cqw max(30px,8.6cqw) minmax(0,1fr) auto;align-items:center;gap:2.4cqw;padding:1.1cqw 0;
+  border-bottom:1px solid color-mix(in srgb,var(--wr-ink) 12%,transparent)}
+.wr-hundred .n{font-weight:800;font-size:max(.85rem,3.8cqw);text-align:right;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.wr-hundred .wr-cover{width:max(30px,8.6cqw)}
+.wr-hundred li div{display:flex;flex-direction:column;min-width:0}
+.wr-hundred b{font-weight:700;font-size:max(.8rem,3.5cqw);line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wr-hundred div span{font-size:max(.68rem,2.9cqw);opacity:.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wr-hundred .m{font-weight:700;font-size:max(.66rem,2.8cqw);opacity:.85;font-variant-numeric:tabular-nums;white-space:nowrap}
+.wr-hundred li.podium{grid-template-columns:8cqw 15cqw minmax(0,1fr) auto;padding:2cqw 0}
+.wr-hundred li.podium .wr-cover{width:15cqw}
+.wr-hundred li.podium .n{font-size:max(1.4rem,7cqw);color:var(--wr-acc)}
+.wr-hundred li.podium b{font-size:max(1rem,4.8cqw);letter-spacing:-.02em}
+.wr-hundred li.ten .n{color:var(--wr-acc)}
+.wr-hundred li.sep{padding:4cqw 0 1cqw 10cqw;font-weight:800;font-size:max(.68rem,2.8cqw);letter-spacing:.14em;text-transform:uppercase;color:var(--wr-acc)}
+.wr-bars .now.stay i{animation-play-state:paused}
+.wr-poster{position:fixed;left:-10000px;top:0;width:600px;padding:44px 40px 34px;background:var(--wr-bg);color:var(--wr-ink);font-family:var(--font)}
+.wr-poster header{display:flex;flex-direction:column;gap:4px;margin-bottom:22px}
+.wr-poster header small{font-weight:700;font-size:12px;letter-spacing:.14em;text-transform:uppercase;opacity:.75}
+.wr-poster header b{font-weight:800;font-size:60px;line-height:.9;letter-spacing:-.05em}
+.wr-poster header span{font-weight:700;font-size:15px;color:var(--wr-acc)}
+.wr-poster .cols{display:grid;grid-template-columns:1fr 1fr;gap:0 22px}
+.wr-poster ol{list-style:none;margin:0;padding:0;min-width:0}
+.wr-poster li{display:grid;grid-template-columns:26px minmax(0,1fr);gap:7px;align-items:baseline;padding:4px 0;
+  border-bottom:1px solid color-mix(in srgb,var(--wr-ink) 14%,transparent)}
+.wr-poster .n{font-weight:800;font-size:13px;text-align:right;opacity:.6;font-variant-numeric:tabular-nums}
+.wr-poster li div{font-size:13px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wr-poster li b{font-weight:700}
+.wr-poster li i{font-style:normal;opacity:.6}
+.wr-poster li.top .n{opacity:1;color:var(--wr-acc)}
+.wr-poster li.top b{font-weight:800}
+.wr-poster .mark{margin:22px 0 0;text-align:center;font-weight:700;font-size:11px;letter-spacing:.14em;text-transform:uppercase;opacity:.65}

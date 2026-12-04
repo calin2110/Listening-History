@@ -14,10 +14,20 @@ const WR_THEMES = {   // background, text, accent, contour lines
   pink:   ["#ff92c9", "#1b0a13", "#1b0a13", "rgba(27,10,19,.18)"],
   blue:   ["#1a3cff", "#ffffff", "#ff92c9", "rgba(255,255,255,.2)"],
 };
+// how the top songs and artists are ranked: [id, name, short name]
+const WR_RANKS = [["points", "F1 points", "Points"], ["minutes", "Time listened", "Minutes"], ["plays", "Times played", "Plays"]];
 const WR_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const wr = {pids: [], year: 0, span: 1, d: null, slides: [], i: 0, timer: null, left: 0, started: 0, paused: false,
             muted: false, audio: [], cur: 0, key: null, playlist: [], ctx: null, an: null, level: 0, raf: 0,
-            theme: WR_THEMES.ink, holdT: null, held: false, req: 0};
+            theme: WR_THEMES.ink, holdT: null, held: false, req: 0, stay: false, rank: "points"};
+try { wr.rank = WR_RANKS.some(r => r[0] === localStorage.getItem("music-stats-wrapped-rank"))
+  ? localStorage.getItem("music-stats-wrapped-rank") : "points"; } catch { /* no storage */ }
+const wrRankName = () => WR_RANKS.find(r => r[0] === wr.rank)[1];
+const wrPhrase = name => name.startsWith("F1") ? name : name.toLowerCase();      // "F1 points", "time listened"
+const wrRankBar = () => `<div class="wr-rank wr-ui" role="group" aria-label="Rank by">${WR_RANKS.map(([k, name, short]) =>
+  `<button type="button" data-wr-rank="${k}" title="${name}" aria-pressed="${wr.rank === k}">${short}</button>`).join("")}</div>`;
+const wrRankTools = () => `<div class="wr-tools-row">${wrRankBar()}<button type="button" class="wr-how q wr-ui" data-wr-how
+  aria-label="How the ranking works" title="How the ranking works">?</button></div>`;
 
 // ------------------------------------------------------------- periods --
 function wrYears(pids) {
@@ -61,6 +71,7 @@ function wrMenu() {
     <p class="wr-eyebrow a" style="--d:0">${esc(wrWho(wr.pids))}</p>
     <h2 class="wr-mega a" style="--d:1">Year in<br>review</h2>
     ${who}
+    <div class="wr-rank-menu a" style="--d:1.2"><small>Rank the top songs by</small>${wrRankBar()}</div>
     <div class="wr-periods">${periods.map((p, k) => `<button type="button" class="a${p.span > 1 ? " multi" : ""}" style="--d:${(1.4 + k * .15).toFixed(2)}"
       data-wr-year="${p.year}" data-wr-span="${p.span}"><b>${esc(p.label)}</b>${p.sub ? `<span>${esc(p.sub)}</span>` : ""}</button>`).join("")}</div>
     <p class="wr-foot a" style="--d:1.6">🎧 Sound on: the review plays your songs.</p></section>`;
@@ -74,19 +85,45 @@ async function wrStart(year, span) {
   wrSetTheme("lime");
   $("wr-stage").innerHTML = `<section class="wr-slide wr-center"><p class="wr-big a">Wrapping up<br>${esc(wrTitle(year, span))}…</p></section>`;
   try {
-    const qs = new URLSearchParams({people: wr.pids.join(","), year, span, minplay: state.minplay ? 30 : 0});
-    const r = await fetch("/api/wrapped?" + qs);
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || r.statusText);
-    if (req !== wr.req || !$("wr").open) return;
-    Object.assign(wr, {year, span, d});
-    wr.playlist = d.songs.map(s => s.key);
-    wr.slides = wrBuild(d);
-    $("wr-bars").innerHTML = wr.slides.map(() => `<span><i></i></span>`).join("");
-    wrGo(0);
+    Object.assign(wr, {year, span});
+    if (await wrLoad(req)) wrGo(0);
   } catch (e) {
     $("wr-stage").innerHTML = `<section class="wr-slide wr-center"><p class="wr-big">Couldn’t load the review.</p>
       <p>${esc(e.message)}</p><button type="button" class="wr-btn" data-wr-menu>Back</button></section>`;
+  }
+}
+
+// The review of wr.year / wr.span, ranked by wr.rank, as slides. False if something newer was asked for meanwhile.
+async function wrLoad(req) {
+  const qs = new URLSearchParams({people: wr.pids.join(","), year: wr.year, span: wr.span,
+                                  minplay: state.minplay ? 30 : 0, rank: wr.rank});
+  const r = await fetch("/api/wrapped?" + qs);
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || r.statusText);
+  if (req !== wr.req || !$("wr").open) return false;
+  wr.d = d;
+  wr.playlist = d.songs.slice(0, 10).map(s => s.key);
+  wr.slides = wrBuild(d);
+  $("wr-bars").innerHTML = wr.slides.map(() => `<span><i></i></span>`).join("");
+  return true;
+}
+// Switching the ranking reloads the review and stays on the same slide.
+async function wrSetRank(rank) {
+  if (rank === wr.rank || !WR_RANKS.some(r => r[0] === rank)) return;
+  wr.rank = rank;
+  try { localStorage.setItem("music-stats-wrapped-rank", rank); } catch { /* no storage */ }
+  document.querySelectorAll("#wr [data-wr-rank]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.wrRank === rank)));
+  if (!wr.slides.length) return;                     // on the start screen: used when a review starts
+  const id = wr.slides[wr.i]?.id, req = ++wr.req;
+  wrSetPaused(true);
+  $("wr-frame").classList.add("busy");
+  try {
+    if (await wrLoad(req)) wrGo(Math.max(0, wr.slides.findIndex(s => s.id === id)));
+  } catch (e) {
+    toast(`Couldn't rank by ${wrPhrase(wrRankName())}: ${e.message}.`);
+    wrSetPaused(false);
+  } finally {
+    $("wr-frame").classList.remove("busy");
   }
 }
 
@@ -97,7 +134,12 @@ const wrCover = (x, cls = "") => x?.cover_key
 // a giant number shrinks with its length so it always fits the slide
 const wrFit = v => `font-size:min(27cqw, ${(150 / Math.max(2, (+v).toLocaleString().length * .92)).toFixed(1)}cqw)`;
 const wrNum = (v, dec = 0) => `<span class="wr-count" data-to="${v}" data-dec="${dec}">${(+v).toLocaleString(undefined, {maximumFractionDigits: dec})}</span>`;
-const wrReceipt = x => `${x.points.toLocaleString()} pts · ${plural(x.wins, "win")} · ${plural(x.podiums, "podium")} · ${plural(x.plays, "play")}`;
+const wrMins = x => `${x.minutes.toLocaleString()} min`;
+const wrMetric = x => wr.rank === "minutes" ? wrMins(x) : wr.rank === "plays" ? plural(x.plays, "play") : `${x.points.toLocaleString()} pts`;
+const wrAtOne = x => x.wins ? ` · ${plural(x.wins, "week")} at #1` : "";
+const wrReceipt = x => wr.rank === "minutes" ? `${wrMins(x)} · ${plural(x.plays, "play")}${wrAtOne(x)}`
+  : wr.rank === "plays" ? `${plural(x.plays, "play")} · ${wrMins(x)}${wrAtOne(x)}`
+  : `${x.points.toLocaleString()} pts · ${plural(x.wins, "win")} · ${plural(x.podiums, "podium")} · ${plural(x.plays, "play")}`;
 const wrA = (k, step = .5) => `class="a" style="--d:${(k * step).toFixed(2)}"`;
 
 function wrBuild(d) {
@@ -110,7 +152,7 @@ function wrBuild(d) {
   const top = d.songs[0], art = d.artists[0];
 
   // 1. the very beginning
-  S.push({theme: "ink", dur: 8000, song: d.intro.key, share: `How my ${T} in music started`, html: `<section class="wr-slide">
+  S.push({id: "intro", theme: "ink", dur: 8000, song: d.intro.key, share: `How my ${T} in music started`, html: `<section class="wr-slide">
     <p class="wr-eyebrow a" style="--d:0">${esc(who)} · ${multi ? (d.span === 5 ? "the first five years" : "ten years") : "year in review"}</p>
     <h2 class="wr-mega a" style="--d:.6">${multi ? "Let’s go back to the very beginning." : `${d.year}.<br>Let’s start at the very beginning.`}</h2>
     <div class="wr-track a" style="--d:2">${wrCover(d.intro)}<div><small>The first song ${multi ? "of it all" : "of the year"}, ${esc(niceDay(d.intro.day))}</small>
@@ -123,7 +165,7 @@ function wrBuild(d) {
     return `<div class="wr-ybars">${d.years.map((y, k) => `<div ${wrA(k, .15).replace('class="a"', 'class="a grow"')}>
       <i style="height:${(y.minutes / mx * 100).toFixed(1)}%"></i><span>${String(y.year).slice(2)}</span></div>`).join("")}</div>`;
   })() : "";
-  S.push({theme: "lime", dur: 8000, share: `I listened to ${d.minutes.toLocaleString()} minutes of music ${per}`, html: `<section class="wr-slide">
+  S.push({id: "minutes", theme: "lime", dur: 8000, share: `I listened to ${d.minutes.toLocaleString()} minutes of music ${per}`, html: `<section class="wr-slide">
     <p class="wr-eyebrow a" style="--d:0">In ${T} you listened for</p>
     <p class="wr-giant a wipe" style="--d:.4;${wrFit(d.minutes)}">${wrNum(d.minutes)}</p><p class="wr-unit a" style="--d:.8">minutes</p>
     <p class="wr-lead a" style="--d:1.6">That’s ${(d.minutes / 1440).toLocaleString(undefined, {maximumFractionDigits: 1})} days of nonstop music,
@@ -136,7 +178,7 @@ function wrBuild(d) {
   // 3. genres
   if (d.genres.length) {
     const g0 = d.genres[0], mx = g0.share;
-    S.push({theme: "violet", dur: 9000, song: g0.song?.key, share: `My top genres ${per}: ${d.genres.slice(0, 3).map(g => g.genre).join(", ")}`,
+    S.push({id: "genres", theme: "violet", dur: 9000, song: g0.song?.key, share: `My top genres ${per}: ${d.genres.slice(0, 3).map(g => g.genre).join(", ")}`,
       html: `<section class="wr-slide">
       <p class="wr-eyebrow a" style="--d:0">Your top genres</p>
       <h2 class="wr-mega a" style="--d:.4">${esc(g0.genre)}</h2>
@@ -150,7 +192,7 @@ function wrBuild(d) {
   // 4. listening age
   if (d.age) {
     const a = d.age, pa = d.prev.age;
-    S.push({theme: "coral", dur: 9000, song: a.song?.key, share: `My listening age ${per}: ${a.age}`, html: `<section class="wr-slide">
+    S.push({id: "age", theme: "coral", dur: 9000, song: a.song?.key, share: `My listening age ${per}: ${a.age}`, html: `<section class="wr-slide">
       <p class="wr-eyebrow a" style="--d:0">Your listening age</p>
       <p class="wr-giant a wipe" style="--d:.5;${wrFit(a.age)}">${wrNum(a.age)}</p>
       <p class="wr-lead a" style="--d:1.3">You listened like someone who was ${bump} in ${a.peak}: your sweet spot was music from
@@ -169,7 +211,7 @@ function wrBuild(d) {
       const hit = m.months.find(x => +x.month.slice(5) === k + 1);
       return `<div><span>${hit ? names[hit.mood].emoji : "·"}</span><small>${mo}</small></div>`;
     }).join("")}</div><p class="wr-foot a" style="--d:3">Each month’s mood: the one it had more of than your usual.</p>` : "";
-    S.push({theme: "pink", dur: 10000, song: s0?.key, share: `My ${T} in music felt like ${m0.name}`, html: `<section class="wr-slide">
+    S.push({id: "moods", theme: "pink", dur: 10000, song: s0?.key, share: `My ${T} in music felt like ${m0.name}`, html: `<section class="wr-slide">
       <p class="wr-eyebrow a" style="--d:0">Your listening moods</p>
       <h2 class="wr-mega a" style="--d:.4"><span class="wr-emoji">${m0.emoji}</span> ${esc(m0.name)}</h2>
       <p class="wr-lead a" style="--d:.9">${pct(m.mix[order[0]])} of the lyrics you heard${s0 ? `, with “${esc(s0.title)}” as its anthem` : ""}.</p>
@@ -180,7 +222,7 @@ function wrBuild(d) {
 
   // 6. the time machine (5 and 10 years): each year's champions
   if (multi && d.years?.length) {
-    S.push({theme: "teal", dur: 6000 + d.years.length * 1100, share: `My #1 song of every year, ${T}`, html: `<section class="wr-slide">
+    S.push({id: "machine", theme: "teal", dur: 6000 + d.years.length * 1100, share: `My #1 song of every year, ${T}`, html: `<section class="wr-slide">
       <p class="wr-eyebrow a" style="--d:0">Time machine</p>
       <h2 class="wr-title a" style="--d:.3">Your #1 of every year</h2>
       <ol class="wr-tm">${d.years.map((y, k) => `<li ${wrA(1 + k * .45, 1)}><span class="y">${y.year}</span>${wrCover(y.song)}
@@ -190,7 +232,7 @@ function wrBuild(d) {
   // 7. a song from every release year
   if (d.release_years.length >= 3) {
     const rel = d.release_years;
-    S.push({theme: "cream", dur: 5000 + rel.length * 900, song: rel[0].song.key, share: `My favourite song from every year, ${rel[rel.length - 1].year}–${rel[0].year}`,
+    S.push({id: "capsule", theme: "cream", dur: 5000 + rel.length * 900, song: rel[0].song.key, share: `My favourite song from every year, ${rel[rel.length - 1].year}–${rel[0].year}`,
       html: `<section class="wr-slide">
       <p class="wr-eyebrow a" style="--d:0">Time capsule · played ${per}</p>
       <h2 class="wr-title a" style="--d:.3">Your favourite song from every year</h2>
@@ -201,7 +243,7 @@ function wrBuild(d) {
   // 8. discoveries and the biggest day (one year)
   if (!multi && (d.new_top || d.big_day)) {
     const n = d.new_top, b = d.big_day;
-    S.push({theme: "blue", dur: 9000, song: n?.top_song?.key || b?.song?.key, share: n ? `My best new discovery of ${d.year}: ${n.title}` : `My biggest music day of ${d.year}`,
+    S.push({id: "discover", theme: "blue", dur: 9000, song: n?.top_song?.key || b?.song?.key, share: n ? `My best new discovery of ${d.year}: ${n.title}` : `My biggest music day of ${d.year}`,
       html: `<section class="wr-slide">
       ${n ? `<p class="wr-eyebrow a" style="--d:0">${d.new_artists.toLocaleString()} artists were new to you</p>
       <p class="wr-lead a" style="--d:.4">The one that stuck:</p>
@@ -214,15 +256,15 @@ function wrBuild(d) {
   // 9. top artists, as a pack of trading cards
   if (d.artists.length) {
     const five = d.artists.slice(0, 5);
-    S.push({theme: "ink", dur: 13000, song: art.top_song?.key, share: `My top artists ${per}: ${five.map(a => a.title).join(", ")}`, html: `<section class="wr-slide">
-      <div class="wr-row a" style="--d:0"><p class="wr-eyebrow">Your top artists</p><button type="button" class="wr-how wr-ui" data-wr-how>How the points work</button></div>
+    S.push({id: "cards", theme: "ink", dur: 13000, song: art.top_song?.key, share: `My top artists ${per}: ${five.map(a => a.title).join(", ")}`, html: `<section class="wr-slide">
+      <div class="wr-row a" style="--d:0"><p class="wr-eyebrow">Your top artists</p>${wrRankTools()}</div>
       <div class="wr-cards">${five.map((a, k) => `<div class="wr-card${k ? "" : " one"}" style="--k:${k};--flip:${(1.4 + (4 - k) * .75).toFixed(2)}s">
         <div class="in"><div class="back"><span>${k + 1}</span></div>
         <div class="front">${wrCover(a)}<span class="rk">#${k + 1}</span><b>${esc(a.title)}</b>
-          <small>${a.points.toLocaleString()} pts · ${plural(a.wins, "win")}</small></div></div></div>`).join("")}</div>
+          <small>${wrMetric(a)}${wr.rank === "points" ? ` · ${plural(a.wins, "win")}` : ""}</small></div></div></div>`).join("")}</div>
       ${d.artists.length > 5 ? `<ol class="wr-rest">${d.artists.slice(5).map((a, k) => `<li ${wrA(5.4 + k * .25, 1)}><span>${k + 6}</span>${esc(a.title)}</li>`).join("")}</ol>` : ""}
 </section>`});
-    S.push({theme: "violet", dur: 9000, share: `My #1 artist ${per}: ${art.title}`, html: `<section class="wr-slide">
+    S.push({id: "artist", theme: "violet", dur: 9000, share: `My #1 artist ${per}: ${art.title}`, html: `<section class="wr-slide">
       <p class="wr-eyebrow a" style="--d:0">Your #1 artist</p>
       <div class="wr-hero a" style="--d:.3">${wrCover(art, "big spin")}<h2 class="wr-mega">${esc(art.title)}</h2></div>
       <div class="wr-stats a" style="--d:1.2"><div><b>${wrNum(art.minutes)}</b>minutes</div><div><b>${pct(art.share)}</b>of it all</div>
@@ -240,7 +282,7 @@ function wrBuild(d) {
       return `<i class="${w.rank === 1 ? "win" : w.rank <= 3 ? "pod" : ""}" style="left:${Math.max(0, Math.min(99, x)).toFixed(2)}%;--h:${(w.plays / mx * 100).toFixed(1)}%"></i>`;
     }).join("");
     const peak = j.reduce((a, w) => w.plays > a.plays ? w : a, j[0] || {plays: 0});
-    S.push({theme: "lime", dur: 10000, song: top.key, share: `My #1 song ${per}: ${top.title} by ${top.sub}`, html: `<section class="wr-slide">
+    S.push({id: "journey", theme: "lime", dur: 10000, song: top.key, share: `My #1 song ${per}: ${top.title} by ${top.sub}`, html: `<section class="wr-slide">
       <p class="wr-eyebrow a" style="--d:0">Your top song’s journey</p>
       <div class="wr-track big a" style="--d:.3">${wrCover(top, "big")}<div><b>${esc(top.title)}</b><span>${esc(top.sub)}</span></div></div>
       <div class="wr-journey a" style="--d:1.2">${bars}<div class="axis">${multi ? `<span>${d.from}</span><span>${d.to}</span>`
@@ -252,23 +294,39 @@ function wrBuild(d) {
 
   // 11. the top 10 songs, counted down
   if (d.songs.length) {
-    const n = d.songs.length, king = d.plays_king;
-    S.push({theme: "coral", dur: 7000 + n * 900, song: top.key, share: `My top songs ${per}: ${d.songs.slice(0, 5).map(s => s.title).join(", ")}`,
+    const ten = d.songs.slice(0, 10), n = ten.length;
+    const alts = WR_RANKS.filter(([k]) => k !== wr.rank && d.kings?.[k] && d.kings[k].key !== top.key)
+      .map(([k, name], i) => `${i ? "by" : "By"} ${wrPhrase(name)}, “${esc(d.kings[k].title)}”${i ? "" : " would have won"}`);
+    S.push({id: "top10", theme: "coral", dur: 7000 + n * 900, song: top.key, share: `My top songs ${per}: ${d.songs.slice(0, 5).map(s => s.title).join(", ")}`,
       html: `<section class="wr-slide">
-      <div class="wr-row a" style="--d:0"><p class="wr-eyebrow">Your top songs</p><button type="button" class="wr-how wr-ui" data-wr-how>How the points work</button></div>
-      <ol class="wr-top">${d.songs.map((s, k) => `<li class="a" style="--d:${(0.6 + (n - 1 - k) * .8).toFixed(2)}"><span class="n">${k + 1}</span>${wrCover(s)}
+      <div class="wr-row a" style="--d:0"><p class="wr-eyebrow">Your top songs</p>${wrRankTools()}</div>
+      <ol class="wr-top">${ten.map((s, k) => `<li class="a" style="--d:${(0.6 + (n - 1 - k) * .8).toFixed(2)}"><span class="n">${k + 1}</span>${wrCover(s)}
         <div><b>${esc(s.title)}</b><span>${esc(s.sub)}</span><small>${wrReceipt(s)}</small></div></li>`).join("")}</ol>
-      ${king && king.key !== top.key ? `<p class="wr-foot a" style="--d:${(0.8 + n * .8).toFixed(2)}">By plays alone, “${esc(king.title)}” (${king.plays}) would have won.
-        Points reward the songs that kept winning weeks.</p>` : ""}</section>`});
+      ${alts.length ? `<p class="wr-foot a" style="--d:${(0.8 + n * .8).toFixed(2)}">${alts.join("; ")}.</p>` : ""}</section>`});
+  }
+
+  // 12. the top 100, rolling up from #100 to #1 like credits (scroll it yourself to stop the roll)
+  if (d.songs.length > 10) {
+    const L = d.songs, seps = {10: "11–25", 25: "26–50", 50: `51–${L.length}`};
+    S.push({id: "top100", theme: "ink", dur: 32000, song: (L[1] || top).key, poster: true, onShow: wrRoll,
+      share: `My top ${L.length} songs ${per}`, html: `<section class="wr-slide wr-100">
+      <div class="wr-row a" style="--d:0"><p class="wr-eyebrow">Your top ${L.length}</p>${wrRankTools()}</div>
+      <p class="wr-sub a" style="--d:.2">By ${esc(wrPhrase(wrRankName()))} · scroll to look around</p>
+      <ol class="wr-hundred">${L.map((s, k) => `${seps[k] && L.length > k ? `<li class="sep">${seps[k]}</li>` : ""}
+        <li class="r${k < 3 ? " podium" : k < 10 ? " ten" : ""}"><span class="n">${k + 1}</span>
+        ${s.cover_key ? `<img class="wr-cover" src="/api/cover?k=${enc(s.cover_key)}" alt="" loading="lazy" referrerpolicy="no-referrer"
+          onerror="this.style.visibility='hidden'">` : `<span class="wr-cover none"></span>`}
+        <div><b>${esc(s.title)}</b><span>${esc(s.sub)}</span></div><span class="m">${wrMetric(s)}</span></li>`).join("")}</ol></section>`});
   }
 
   // 12. the summary card
   const g = d.genres[0], mo = m.mix && Object.keys(m.mix).length ? m.moods.find(x => x.id === Object.keys(m.mix).sort((x, y) => m.mix[y] - m.mix[x])[0]) : null;
   const book = mo ? `The ${mo.name} ${g ? "of " + g.genre : "Sessions"}` : null;
-  S.push({theme: "cream", dur: 15000, song: top?.key, last: true, share: `My ${T} in music`, html: `<section class="wr-slide wr-sum">
+  S.push({id: "summary", theme: "cream", dur: 15000, song: top?.key, last: true, share: `My ${T} in music`, html: `<section class="wr-slide wr-sum">
     <div class="wr-sum-head a" style="--d:0">${wrCover(art || top, "big")}<div><small>${esc(who)}</small><b>${esc(T)}</b><span>in review</span></div></div>
     <div class="wr-sum-cols a" style="--d:.5"><div><small>Top artists</small><ol>${d.artists.slice(0, 5).map((a, k) => `<li><span>${k + 1}</span>${esc(a.title)}</li>`).join("")}</ol></div>
       <div><small>Top songs</small><ol>${d.songs.slice(0, 5).map((s, k) => `<li><span>${k + 1}</span>${esc(s.title)}</li>`).join("")}</ol></div></div>
+    <p class="wr-foot a" style="--d:.8">Ranked by ${esc(wrPhrase(wrRankName()))}</p>
     <div class="wr-sum-stats a" style="--d:1"><div><small>Minutes</small><b>${d.minutes.toLocaleString()}</b></div>
       ${g ? `<div><small>Top genre</small><b>${esc(g.genre)}</b></div>` : ""}
       ${d.age ? `<div><small>Listening age</small><b>${d.age.age}</b></div>` : ""}
@@ -288,6 +346,7 @@ function wrGo(i) {
   const s = wr.slides[i], stage = $("wr-stage");
   wrSetTheme(s.theme);
   stage.innerHTML = s.html;
+  wr.stay = false;
   wrCountUp(stage);
   [...$("wr-bars").children].forEach((b, k) => {
     b.className = "";
@@ -302,12 +361,37 @@ function wrGo(i) {
   wr.left = s.dur;
   wr.started = performance.now();
   wrSetPaused(false);
+  s.onShow?.(stage);
+}
+// Stay on this slide (the timer stops, the music goes on) until the viewer moves on.
+function wrStay() {
+  wr.stay = true;
+  clearTimeout(wr.timer);
+  $("wr-bars").children[wr.i]?.classList.add("stay");
+}
+function wrRoll(stage) {
+  const ol = stage.querySelector(".wr-hundred");
+  if (!ol || reduceMotion()) return;
+  const roll = wr.slides[wr.i].dur - 4500, wait = 1200;
+  let done = 0, last = performance.now(), stopped = false;
+  ol.scrollTop = ol.scrollHeight;
+  const stop = () => { if (!stopped) { stopped = true; wrStay(); } };
+  for (const ev of ["wheel", "touchstart", "pointerdown"]) ol.addEventListener(ev, stop, {passive: true, once: true});
+  const step = now => {
+    if (stopped || !ol.isConnected) return;
+    if (!wr.paused) done += now - last;
+    last = now;
+    const p = Math.max(0, Math.min((done - wait) / roll, 1)), e = p < .5 ? 2 * p * p : 1 - (2 - 2 * p) ** 2 / 2;
+    ol.scrollTop = (ol.scrollHeight - ol.clientHeight) * (1 - e);
+    if (p < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
 }
 function wrNext() { if (wr.i < wr.slides.length - 1) wrGo(wr.i + 1); }
 function wrArm() {
   clearTimeout(wr.timer);
   const s = wr.slides[wr.i];
-  if (!s || s.last) return;
+  if (!s || s.last || wr.stay) return;
   wr.timer = setTimeout(wrNext, Math.max(0, wr.left));
 }
 function wrSetPaused(p) {
@@ -486,7 +570,7 @@ async function wrShare() {
   btn.disabled = true;
   try {
     const lib = await loadH2I();
-    await Promise.all([...frame.querySelectorAll("img")].map(img => {
+    await Promise.all(s?.poster ? [] : [...frame.querySelectorAll("img")].map(img => {
       if (!img.src.includes("/api/cover") || img.src.includes("proxy=1")) return null;
       img.src += "&proxy=1";
       return img.decode().catch(() => { img.style.visibility = "hidden"; });
@@ -495,11 +579,20 @@ async function wrShare() {
       el.classList.add("fin");
       el.textContent = (+el.dataset.to).toLocaleString(undefined, {maximumFractionDigits: +el.dataset.dec || 0});
     });
-    frame.classList.add("snap");
-    const blob = await lib.toBlob(frame, {pixelRatio: 2, skipFonts: true, backgroundColor: wr.theme[0],
-      style: {margin: "0", borderRadius: "0", boxShadow: "none"},
-      filter: el => !(el.nodeType === 1 && el.matches(".wr-ui, .wr-bars, .wr-tools"))});
-    frame.classList.remove("snap");
+    let blob;
+    if (s?.poster) {                                   // the whole top 100 on one tall picture
+      const poster = wrPoster();
+      try {
+        blob = await lib.toBlob(poster, {pixelRatio: 2, skipFonts: true, backgroundColor: wr.theme[0],
+                                         style: {position: "static", left: "0"}});
+      } finally { poster.remove(); }
+    } else {
+      frame.classList.add("snap");
+      blob = await lib.toBlob(frame, {pixelRatio: 2, skipFonts: true, backgroundColor: wr.theme[0],
+        style: {margin: "0", borderRadius: "0", boxShadow: "none"},
+        filter: el => !(el.nodeType === 1 && el.matches(".wr-ui, .wr-bars, .wr-tools"))});
+      frame.classList.remove("snap");
+    }
     const name = `year-in-review-${wrTitle(wr.year, wr.span)}-${wr.i + 1}.png`;
     const file = new File([blob], name, {type: "image/png"}), text = s?.share || `My ${wrTitle(wr.year, wr.span)} in music`;
     if (navigator.canShare?.({files: [file]})) {
@@ -519,17 +612,32 @@ async function wrShare() {
   }
 }
 
+function wrPoster() {
+  const d = wr.d, L = d.songs, half = Math.ceil(L.length / 2), el = document.createElement("div");
+  el.className = "wr-poster";
+  el.style.cssText = `--wr-bg:${wr.theme[0]};--wr-ink:${wr.theme[1]};--wr-acc:${wr.theme[2]}`;
+  const col = (from, to) => `<ol>${L.slice(from, to).map((s, k) => `<li class="${from + k < 3 ? "top" : ""}"><span class="n">${from + k + 1}</span>
+    <div><b>${esc(s.title)}</b> <i>${esc(s.sub)}</i></div></li>`).join("")}</ol>`;
+  el.innerHTML = `<header><small>${esc(wrWho(wr.pids))} · ${esc(wrTitle(wr.year, wr.span))} in review</small>
+    <b>Top ${L.length} songs</b><span>By ${esc(wrPhrase(wrRankName()))}</span></header>
+    <div class="cols">${col(0, half)}${col(half, L.length)}</div><p class="mark">Year in review · What I listened to</p>`;
+  $("wr").appendChild(el);
+  return el;
+}
+
 function wrHow() {
   wrSetPaused(true);
   const f = wr.d?.formula?.points || [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
   $("wr-how-box").hidden = false;
-  $("wr-how-box").innerHTML = `<div class="wr-how-card"><h3>How the points work</h3>
+  $("wr-how-box").innerHTML = `<div class="wr-how-card"><h3>How the ranking works</h3>
     <p>Every week is a race. Songs (and, separately, artists) are ranked by how often you played them that week,
       and the top 10 score <b>${f.join(", ")}</b> points, like Formula 1. Songs tied on plays share the points of the places they tie for.</p>
     <p>Bigger races count more: the points are multiplied by <b>log₂(1 + contested plays)</b>, the week’s plays minus the leader’s
       lead over the runner-up. A song played 200 times in one week and never again wins one race, and a small one;
       two songs battling it out make the biggest races of all.</p>
     <p>The champion is the song with the most points over the whole ${wr.span > 1 ? "period" : "year"}. Total plays break ties.</p>
+    <p>Prefer plain totals? Switch to <b>Minutes</b> (time listened) or <b>Plays</b> (times played) at the top of the ranking
+      slides; the whole review then ranks that way.</p>
     <button type="button" class="wr-btn" data-wr-how-close>Got it</button></div>`;
 }
 
@@ -553,7 +661,7 @@ document.addEventListener("keydown", e => {
 // hold to pause, tap the left third to go back and the rest to go on
 const wrStage = $("wr-stage");
 wrStage.addEventListener("pointerdown", e => {
-  if (!wr.slides.length || e.target.closest("button, a")) return;
+  if (!wr.slides.length || e.target.closest("button, a, .wr-hundred")) return;
   wr.held = false;
   wr.holdT = setTimeout(() => { wr.held = true; wrSetPaused(true); }, 220);
 });
@@ -568,10 +676,11 @@ wrStage.addEventListener("click", e => {
     return wrMenu();
   }
   if (b?.dataset.wrYear) return wrStart(+b.dataset.wrYear, +b.dataset.wrSpan);
+  if (b?.dataset.wrRank) return wrSetRank(b.dataset.wrRank);
   if (b?.hasAttribute("data-wr-menu")) { wrStopStory(); return wrMenu(); }
   if (b?.hasAttribute("data-wr-again")) return wrGo(0);
   if (b?.hasAttribute("data-wr-how")) return wrHow();
-  if (b || !wr.slides.length) return;
+  if (b || !wr.slides.length || e.target.closest(".wr-hundred")) return;
   if (wr.skipClick) { wr.skipClick = false; return; }
   const box = wrStage.getBoundingClientRect();
   if (e.clientX - box.left < box.width / 3) wrGo(wr.i - 1); else wrNext();

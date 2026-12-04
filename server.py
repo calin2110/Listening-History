@@ -3827,6 +3827,8 @@ Library._lyrics_stats = _lyrics_stats
 # their songs.
 
 F1_POINTS = (25, 18, 15, 12, 10, 8, 6, 4, 2, 1)
+# the year in review can also rank by plain listening time or plain play count (columns of _standings' s)
+RANKINGS = {"points": "score DESC, plays DESC, f", "minutes": "ms DESC, plays DESC, f", "plays": "plays DESC, ms DESC, f"}
 REMINISCENCE_AGE = 17          # people love the music of their late teens most: the "reminiscence bump"
 
 
@@ -3846,18 +3848,20 @@ def _f1_sql(c_sql, key):
                 FROM r JOIN wt USING (lyear, w))"""
 
 
-def _standings(self, c_sql, key, limit=10, by_year=False):
+def _standings(self, c_sql, key, limit=10, by_year=False, rank="points"):
     """The season's standings: [(k, score, plays, ms, wins, podiums, top10 weeks, weeks played)],
-    best first, for the whole period or ({year: [...]} with by_year) per year."""
+    best first (by points, or by listening time or plays: see RANKINGS), for the whole period or
+    ({year: [...]} with by_year) per year."""
     grp = "lyear, k" if by_year else "k"
+    order = RANKINGS[rank]
     rows = self.q(_f1_sql(c_sql, key) + f"""
         , s AS (SELECT {grp}, sum(p * wgt) AS score, sum(n) AS plays, sum(ms) AS ms,
                        count(*) FILTER (WHERE rk = 1) AS wins, count(*) FILTER (WHERE rk <= 3) AS podiums,
                        count(*) FILTER (WHERE rk <= 10) AS top10, count(*) AS weeks, min(f) AS f
                 FROM pts GROUP BY {grp})
         SELECT {grp}, score, plays, ms, wins, podiums, top10, weeks FROM s
-        QUALIFY row_number() OVER ({'PARTITION BY lyear ' if by_year else ''}ORDER BY score DESC, plays DESC, f) <= {int(limit)}
-        ORDER BY {'lyear, ' if by_year else ''}score DESC, plays DESC, f""")
+        QUALIFY row_number() OVER ({'PARTITION BY lyear ' if by_year else ''}ORDER BY {order}) <= {int(limit)}
+        ORDER BY {'lyear, ' if by_year else ''}{order}""")
     if not by_year:
         return [(k, float(sc), int(n), int(ms), w, pod, t10, wk) for k, sc, n, ms, w, pod, t10, wk in rows]
     out = defaultdict(list)
@@ -3887,8 +3891,9 @@ def _listening_age(self, c_sql, end_year):
             "song": self._song(hit[0][0]) if hit else None}
 
 
-def _wrapped(self, end_year, span, sel, minplay_ms, meta, meta_version, moods, mood_version):
-    """Everything the year in review shows, for the calendar years end_year - span + 1 .. end_year."""
+def _wrapped(self, end_year, span, sel, minplay_ms, meta, meta_version, moods, mood_version, rank="points"):
+    """Everything the year in review shows, for the calendar years end_year - span + 1 .. end_year, with the
+    top songs and artists ranked by `rank` (see RANKINGS)."""
     self.sync_info(meta)
     moods.sync()
     y0, y1 = end_year - span + 1, end_year
@@ -3915,15 +3920,19 @@ def _wrapped(self, end_year, span, sel, minplay_ms, meta, meta_version, moods, m
         return {"title": art.title[k], "key": art.keys[k], "cover_key": self.keys[tid] if tid is not None else None,
                 "top_song": self._song(tid) if tid is not None else None, **rec}
 
-    song_rows = _standings(self, c, "tid")
+    song_rows = _standings(self, c, "tid", 100, rank=rank)            # the top 100
     songs = [receipt(r) for r in song_rows]
-    artists = [receipt(r, False) for r in _standings(self, c, "art")]
+    artists = [receipt(r, False) for r in _standings(self, c, "art", rank=rank)]
     for a in artists:                                    # how much of the listening went to this artist
         a["share"] = a["minutes"] * 60000 / ms
 
-    # what raw plays alone would have crowned (to show what the points change)
-    by_plays = self.q(f"WITH c AS ({c}) SELECT tid, count(*) FROM c GROUP BY tid ORDER BY count(*) DESC, min(i) LIMIT 1")
-    plays_king = self._song(by_plays[0][0], plays=by_plays[0][1]) if by_plays else None
+    # what each way of ranking would have crowned (to show what the choice changes)
+    s_all = _f1_sql(c, "tid") + """, s AS (SELECT k AS tid, sum(p * wgt) AS score, sum(n) AS plays, sum(ms) AS ms,
+                                         min(f) AS f FROM pts GROUP BY k)"""
+    kings = {}
+    for how, tid, score, n, ms_ in self.q(s_all + " " + " UNION ALL ".join(
+            f"(SELECT '{how}', tid, score, plays, ms FROM s ORDER BY {order} LIMIT 1)" for how, order in RANKINGS.items())):
+        kings[how] = self._song(tid, points=round(float(score)), plays=int(n), minutes=round(ms_ / 60000))
 
     # the champion's season: its plays week by week, and where it finished each week
     journey = []
@@ -3947,7 +3956,7 @@ def _wrapped(self, end_year, span, sel, minplay_ms, meta, meta_version, moods, m
              f"GROUP BY art HAVING min(lyear) >= {y0})")
     new = self.q(f"WITH c AS ({c}) SELECT count(DISTINCT art) FROM c WHERE {fresh}")[0][0]
     new_top = None
-    for a in _standings(self, f"{c} AND {fresh}", "art", 1):
+    for a in _standings(self, f"{c} AND {fresh}", "art", 1, rank=rank):
         new_top = receipt(a, False)
 
     # genres, by listening time, of the songs whose genre is known
@@ -3968,16 +3977,15 @@ def _wrapped(self, end_year, span, sel, minplay_ms, meta, meta_version, moods, m
     prev_ms = self.q(f"WITH c AS ({prev_c}) SELECT coalesce(sum(ms), 0) FROM c")[0][0]
     prev_age = _listening_age(self, prev_c, y1 - span) if prev_ms else None
 
-    # the top song of each recent release year, by its points (then plays) in this period
+    # the top song of each recent release year in this period, by the chosen ranking
     ry0, ry1 = y1 - 9, y1
     rel = []
-    s_all = _f1_sql(c, "tid") + """, s AS (SELECT k AS tid, sum(p * wgt) AS score, sum(n) AS plays, min(f) AS f
-                                         FROM pts GROUP BY k)"""
-    for yr, tid, score, n in self.q(s_all + f""" SELECT f.year, s.tid, s.score, s.plays FROM s JOIN rt.tinfo f USING (tid)
-            WHERE f.year BETWEEN {ry0} AND {ry1} AND s.plays >= 2
-            QUALIFY row_number() OVER (PARTITION BY f.year ORDER BY s.score DESC, s.plays DESC, s.f) = 1
+    for yr, tid, score, n, ms_ in self.q(s_all + f""" SELECT f.year, s.tid, s.score, s.plays, s.ms FROM s
+            JOIN rt.tinfo f USING (tid) WHERE f.year BETWEEN {ry0} AND {ry1} AND s.plays >= 2
+            QUALIFY row_number() OVER (PARTITION BY f.year ORDER BY {RANKINGS[rank]}) = 1
             ORDER BY f.year DESC"""):
-        rel.append({"year": yr, "song": self._song(tid, points=round(float(score)), plays=int(n))})
+        rel.append({"year": yr, "song": self._song(tid, points=round(float(score)), plays=int(n),
+                                                   minutes=round(ms_ / 60000))})
 
     # moods from the lyrics: the mix, the songs that sound most like the top moods, and the mood of each month
     lyr = f"""WITH c AS (SELECT a.i, a.pid, a.tid, a.lyear, a.lmonth, coalesce(l.has, FALSE) AS has, l.top, l.share,
@@ -4007,7 +4015,7 @@ def _wrapped(self, end_year, span, sel, minplay_ms, meta, meta_version, moods, m
         "first_day": first_day.isoformat(), "last_day": last_day.isoformat(),
         "prev": {"minutes": round(prev_ms / 60000), "age": prev_age["age"] if prev_age else None,
                  "from": y0 - span, "to": y1 - span},
-        "songs": songs, "artists": artists, "plays_king": plays_king, "journey": journey,
+        "rank": rank, "songs": songs, "artists": artists, "kings": kings, "journey": journey,
         "intro": self._song(tid_first, day=day_first.isoformat()),
         "big_day": {"day": big[0].isoformat(), "minutes": round(big[1] / 60000), "plays": big[2],
                     "song": self._song(big[3]) if big[3] is not None else None},
@@ -4018,8 +4026,8 @@ def _wrapped(self, end_year, span, sel, minplay_ms, meta, meta_version, moods, m
     }
 
     if span > 1:                                         # the time machine: each year's champions
-        ys = _standings(self, c, "tid", 1, by_year=True)
-        ya = _standings(self, c, "art", 1, by_year=True)
+        ys = _standings(self, c, "tid", 1, by_year=True, rank=rank)
+        ya = _standings(self, c, "art", 1, by_year=True, rank=rank)
         mins = dict(self.q(f"WITH c AS ({c}) SELECT lyear, round(sum(ms) / 60000) FROM c GROUP BY lyear"))
         gy = {y: g for y, g in self.q(f"""WITH c AS ({c}) SELECT c.lyear, f.genre FROM c JOIN rt.tinfo f USING (tid)
                     WHERE f.genre <> '' GROUP BY c.lyear, f.genre
@@ -5183,12 +5191,16 @@ class Handler(BaseHTTPRequestHandler):
                                              int(c["minplay_s"] * 1000), self.moods, self.moods.version))
 
     def api_wrapped(self, qs):
-        """?people=<ids>&year=<last calendar year>&span=<how many years, 1-20>&minplay=<seconds>"""
+        """?people=<ids>&year=<last calendar year>&span=<how many years, 1-20>&minplay=<seconds>
+        &rank=points|minutes|plays (how the top songs and artists are ranked; default points)"""
         c = self.common(qs)
+        rank = qs.get("rank") or "points"
+        if rank not in RANKINGS:
+            raise BadParam("rank must be points, minutes or plays")
         year = int(self.num(qs, "year", datetime.now().year, 1990, datetime.now().year + 1))
         span = int(self.num(qs, "span", 1, 1, 20))
         self.send_json(self.lib.wrapped(year, span, tuple(c["people"]), int(c["minplay_s"] * 1000),
-                                        self.meta, self.meta.version, self.moods, self.moods.version))
+                                        self.meta, self.meta.version, self.moods, self.moods.version, rank))
 
     def api_roulette(self, qs):
         c = self.common(qs)

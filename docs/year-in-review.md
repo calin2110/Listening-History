@@ -2,8 +2,8 @@
 
 **🎁 Year in review** (next to "Play your recap") tells one calendar year of listening as a story of full-screen
 slides, in the style of Spotify Wrapped 2026: an intro track, minutes listened, top genres, listening age, moods, a
-time capsule, discoveries, top artists as trading cards, the top song's journey and the top 10 songs, ending on a
-summary card. Music plays the whole way through, and the topographic map behind the slides moves with it.
+time capsule, discoveries, top artists as trading cards, the top song's journey, the top 10 and the top 100 songs,
+ending on a summary card. Music plays the whole way through, and the topographic map behind the slides moves with it.
 
 ## Picking a review
 
@@ -16,6 +16,32 @@ The start screen lists:
 With more than one person selected on the page, you also pick whose review it is, or **Together** for everyone's plays
 at once. The review counts plays of 30 seconds or more when "Ignore plays under 30 seconds" is on. Years are local
 calendar years, in each play's own time zone.
+
+## Ranking by points, time or plays
+
+The top songs and artists are ranked by **F1 points** by default (see below). You can switch to **Minutes** (time
+listened) or **Plays** (times played): plain totals over the period, where most wins.
+
+The switch is on the start screen ("Rank the top songs by"), and at the top of the artist cards, top 10 and top 100
+slides. Switching mid-story reloads the review and stays on the same slide. Everything that picks a "top" song or
+artist then follows your choice:
+
+- the top 10 and top 100 songs and the top 10 artists
+- the #1 artist and the #1 song's journey
+- the time capsule and the time machine
+- the best new artist
+
+The page remembers your choice. The top 10 slide also says which song would have won under the other two rankings,
+when that's a different song.
+
+## The top 100
+
+The top 100 slide rolls up from #100 to #1 like film credits. The top 3 are large, the top 10 are numbered in colour,
+and labels mark 11–25, 26–50 and 51–100. Each song shows the number it's ranked by: its points, minutes or plays.
+
+Scrolling the list yourself stops the roll, and the story then stays on the slide until you tap outside the list or
+press →. **↗ Share** on this slide makes a tall poster of all 100 songs in two columns instead of a picture of the
+screen.
 
 ## Watching
 
@@ -36,7 +62,8 @@ Each slide plays a song that fits it:
 | Time capsule | The newest year's favourite |
 | Discoveries | The new artist's top song |
 | Artists | The #1 artist's top song |
-| Journey and top songs | The #1 song |
+| Journey and top 10 | The #1 song |
+| Top 100 | The #2 song |
 
 The clips crossfade. When a clip ends, the next top song takes over. A song without a preview clip leaves the
 previous one playing.
@@ -73,9 +100,9 @@ What that does:
 - **Second and third count.** A song that's on the podium every week can beat one that won a few weeks and then
   vanished, just as in F1.
 
-The top songs slide shows each song's receipt: points, wins (weeks at #1), podiums (top 3) and plays. When raw plays
-would have crowned a different song, the slide says so. **How the points work** on the artists and songs slides
-explains this in short.
+The top songs slide shows each song's receipt: points, wins (weeks at #1), podiums (top 3) and plays. With Minutes or
+Plays it shows the minutes, plays and weeks at #1 instead. The **?** next to the ranking switch explains all this in
+short.
 
 ## The other numbers
 
@@ -94,5 +121,11 @@ explains this in short.
 
 ## API
 
-`GET /api/wrapped?people=0&year=2026&span=1&minplay=30` returns everything the slides show for the calendar years
-`year − span + 1` to `year`. `span` is 1–20. Results are cached until the music info or lyrics analyses change.
+`GET /api/wrapped?people=0&year=2026&span=1&minplay=30&rank=points` returns everything the slides show for the
+calendar years `year − span + 1` to `year`:
+
+- `songs` is the top 100.
+- `artists` is the top 10.
+- `kings` is the #1 song under each of the three rankings.
+
+`span` is 1–20. `rank` is `points` (the default), `minutes` or `plays`. Results are cached until the music info or lyrics analyses change.

@@ -21,9 +21,9 @@ artist and full song title. The stats are SQL queries, so the page loads in a fe
 ## Year in review
 
 **🎁 Year in review** tells a year of listening as Wrapped-style slides with music: minutes, top genres, listening
-age, moods, top artists and the top 10 songs, each slide shareable as a picture. Pick any year, the first 5 years or
-the last 10. Top songs are ranked like a Formula 1 season (weekly races, 25-18-15… points), so a one-week binge can't
-win the year. Details and the formula: [docs/year-in-review.md](docs/year-in-review.md).
+age, moods, top artists, the top 10 and the top 100 songs, each slide shareable as a picture. Pick any year, the
+first 5 years or the last 10. Top songs are ranked like a Formula 1 season (weekly races, 25-18-15… points), so a
+one-week binge can't win the year, or switch to time listened or times played. Details and the formula: [docs/year-in-review.md](docs/year-in-review.md).
 
 ## Lyrics Arena
 

@@ -4,6 +4,8 @@ Every future feature or behavior change must add a brief one-line entry here.
 
 ## 2026-12-04
 
+- Top 100 — The year in review ends with your top 100 songs, rolling up from #100 to #1 like credits, scrollable, and shared as a two-column poster.
+- Ranking switch — The year in review ranks by F1 points, time listened or times played, chosen on the start screen or the ranking slides and remembered.
 - Year in review — Wrapped-style story for any calendar year, the first 5 years or the last 10. It covers the intro track, minutes, top genres, listening age, moods, time capsule, discoveries, artist trading cards, the top song's journey, the top 10 and a summary card, with music, a share button on every slide and a contour map that moves with the sound.
 - Season points — The year in review ranks songs and artists by weekly races scoring 25-18-15-12-10-8-6-4-2-1, weighted by log₂(1 + contested plays), so a one-week binge can't win the year.
 
